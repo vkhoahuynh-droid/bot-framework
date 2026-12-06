@@ -1,0 +1,35 @@
+# Bot Manager plan
+
+Status: planned, not started. Decisions recorded 2026-12-06.
+
+## Goal
+Managers run bots built with this framework. A Windows manager drives Android devices, rooted or not, over adb. An Android manager runs on the phone itself, rooted or not. Managers install and update bots from GitHub Releases, report failures to a T3 Code fix loop, and pick up fixed versions after they are promoted.
+
+```
+Bot repos (Fillwords, ...) ──CI──▶ GitHub Releases (beta / stable)
+        ▲                                   │ poll, download, verify
+        │ fix, PR, beta release             ▼
+   T3 Code scheduled task ◀── GitHub Issue ◀── Manager (Windows / Android)
+                            + diagnostic bundle
+```
+
+## Decisions
+| Topic | Decision |
+| --- | --- |
+| Release location | Each bot has its own private repo and publishes its own GitHub Releases. Every bot uses the shared manifest format. |
+| Deployment gate | Agent fixes publish **beta** pre-releases only. The user promotes to **stable**. Managers run stable unless a device opts into beta. |
+| Android non-root | Shizuku is acceptable (shell-level rights for the `app_process` injector and screencap). Accessibility service is only a fallback. |
+| Manager credentials | A fine-grained GitHub token per manager: read releases and write issues on bot repos only. Nothing broader on devices. |
+| iOS | **Unsupported for now.** No WebDriverAgent or jailbreak work. |
+| Fix-loop trigger | GitHub Issues labelled `bot-failure` act as the queue, and a T3 Code scheduled task handles them. There is no direct inbound call into T3 Code. |
+
+## Phases
+0. **Contract (framework).** Covers the `bot.json` manifest, the run protocol and a device transport trait in `templates/rust-android-driver`. The manifest holds the game package and versionCodes, platforms, whether root is needed, a file per platform, SHA-256 checksums and the minimum manager version. The run protocol defines standard arguments, JSON-line events on stdout, exit codes and `report.json`. The transport trait has an adb-from-PC implementation and an on-device local shell implementation. Fillwords is updated to the contract and becomes the first bot.
+1. **Release pipeline.** Give Fillwords its own private repo. GitHub Actions builds the Windows exe, the Android aarch64 binary, the injector jar, the manifest and checksums, and publishes a Release. Beta and stable channels.
+2. **Windows manager MVP (Rust).** Finds devices and detects root. Downloads and verifies releases, switches versions atomically and keeps the previous one for rollback. Runs bots under a watchdog, several devices in parallel and on schedules, and collects reports and `artifacts/unknown/`.
+3. **Fix loop.** On a failure or a new unknown reason, the manager uploads a bundle (to a draft release or a private diagnostics repo) and opens an issue. The T3 scheduled task diagnoses, fixes, opens a PR and builds a beta. A health check gates the new version, with automatic rollback.
+4. **Android manager (Kotlin plus bundled Rust binaries).** Rooted devices first: run the bot through `su`, which enables the injector, memory oracle and config watch. Then non-root through Shizuku.
+
+## Risks
+- Unattended play on real accounts can break a game's terms of service and get accounts banned. Human-like timing reduces this risk but does not remove it.
+- An agent-written fix reaching devices without review is the largest operational risk. The stable-promotion gate is the mitigation.
