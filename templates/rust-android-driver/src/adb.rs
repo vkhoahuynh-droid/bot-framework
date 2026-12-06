@@ -1,0 +1,830 @@
+use crate::humanizer::TimedPoint;
+use crate::inject::{decimate, GestureReport, Injector};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const EV_SYN: u16 = 0;
+const EV_KEY: u16 = 1;
+const EV_ABS: u16 = 3;
+const SYN_REPORT: u16 = 0;
+const BTN_TOUCH: u16 = 330;
+const ABS_MT_SLOT: u16 = 47;
+const ABS_MT_POSITION_X: u16 = 53;
+const ABS_MT_POSITION_Y: u16 = 54;
+const ABS_MT_TRACKING_ID: u16 = 57;
+
+/// Slow transports (one process per sample) keep at most one sample per this many ms.
+const LEGACY_SAMPLE_GAP_MS: u32 = 40;
+
+/// su binaries tried in order: MuMu (`mu_bak`), Magisk/KernelSU/SuperSU locations, PATH.
+pub const SU_CANDIDATES: &[&str] = &[
+    "/system/xbin/mu_bak",
+    "/system/bin/su",
+    "/system/xbin/su",
+    "/sbin/su",
+    "/debug_ramdisk/su",
+    "su",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputMode {
+    /// Persistent `app_process` injector first, then root evdev, then shell `input`.
+    #[default]
+    Auto,
+    /// Persistent `app_process` injector (no root; exact gesture timing).
+    Inject,
+    /// Root `/dev/input/eventX` MT Protocol B injection via `sendevent`.
+    RootEvdev,
+    /// Shell `input` commands (no root; ~30-40 ms per sample).
+    Adb,
+}
+
+impl FromStr for InputMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "inject" => Ok(Self::Inject),
+            "root-evdev" | "evdev" => Ok(Self::RootEvdev),
+            "adb" => Ok(Self::Adb),
+            other => Err(format!(
+                "invalid input mode {other:?} (expected auto, inject, root-evdev, or adb)"
+            )),
+        }
+    }
+}
+
+/// How to run a command as root on the device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootShell {
+    /// `None` when `adb shell` is already `uid=0`; otherwise the su binary to use.
+    pub su: Option<String>,
+}
+
+impl RootShell {
+    /// Wraps `cmd` so it runs as root inside `adb shell` (quoting handled here).
+    pub fn wrap(&self, cmd: &str) -> String {
+        match &self.su {
+            Some(su) => format!("{} -c {}", shell_quote(su), shell_quote(cmd)),
+            None => format!("sh -c {}", shell_quote(cmd)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TouchscreenInfo {
+    pub device: String,
+    pub min_x: i32,
+    pub max_x: i32,
+    pub min_y: i32,
+    pub max_y: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvdevTouch {
+    pub root: RootShell,
+    pub device: String,
+    pub min_x: i32,
+    pub max_x: i32,
+    pub min_y: i32,
+    pub max_y: i32,
+    pub screen_w: u32,
+    pub screen_h: u32,
+}
+
+impl EvdevTouch {
+    pub fn map_x(&self, x: i32) -> i32 {
+        map_axis(x, self.screen_w, self.min_x, self.max_x)
+    }
+
+    pub fn map_y(&self, y: i32) -> i32 {
+        map_axis(y, self.screen_h, self.min_y, self.max_y)
+    }
+}
+
+fn map_axis(pixel: i32, screen_extent: u32, axis_min: i32, axis_max: i32) -> i32 {
+    if screen_extent <= 1 || axis_max <= axis_min {
+        return pixel.clamp(axis_min, axis_max.max(axis_min));
+    }
+    let max_px = (screen_extent - 1) as i64;
+    let clamped = (pixel as i64).clamp(0, max_px);
+    let span = (axis_max as i64) - (axis_min as i64);
+    let scaled = (clamped * span + (max_px / 2)) / max_px;
+    (axis_min as i64 + scaled) as i32
+}
+
+/// Which activity has input focus. Ad SDKs (Unity Ads, AppLovin, AdMob, Mintegral...) run
+/// as extra activities inside the game's own package, so a package check cannot see them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Focus {
+    /// One of the game's own activities.
+    Game,
+    /// Another activity inside the game package: almost always an ad.
+    GameAd(String),
+    /// A different app (Play Store, browser, launcher...), e.g. after an ad redirect.
+    External(String),
+    Unknown,
+}
+
+/// Classifies `dumpsys window` output. `game_activities` are substrings that identify the
+/// game's own activities (e.g. `"UnityPlayer"`); record them at bring-up.
+pub fn parse_focus(dumpsys: &str, package: &str, game_activities: &[&str]) -> Focus {
+    // Prefer the focused app (stable during window transitions), then the focused window.
+    let component = ["mFocusedApp=", "mCurrentFocus="].iter().find_map(|key| {
+        let line = dumpsys.lines().find(|l| l.contains(key))?;
+        line.split_whitespace()
+            .find(|tok| tok.contains('/'))
+            .map(|tok| tok.trim_end_matches('}').to_string())
+    });
+    let Some(component) = component else {
+        return Focus::Unknown;
+    };
+    let (pkg, activity) = component.split_once('/').unwrap_or((&component, ""));
+    if pkg != package {
+        Focus::External(component.clone())
+    } else if game_activities.iter().any(|a| activity.contains(a)) {
+        Focus::Game
+    } else {
+        Focus::GameAd(activity.to_string())
+    }
+}
+
+#[derive(Debug)]
+pub enum AdbError {
+    Spawn {
+        path: String,
+        source: std::io::Error,
+    },
+    CommandFailed {
+        status: Option<i32>,
+        stderr: String,
+    },
+    InvalidScreencap {
+        len: usize,
+    },
+    RootUnavailable,
+    Injector(String),
+}
+
+impl fmt::Display for AdbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Spawn { path, source } => write!(f, "failed to spawn adb at {path}: {source}"),
+            Self::CommandFailed { status, stderr } => {
+                write!(f, "adb command failed (status {status:?}): {stderr}")
+            }
+            Self::InvalidScreencap { len } => write!(f, "invalid screencap output ({len} bytes)"),
+            Self::RootUnavailable => write!(f, "root requested but unavailable on target"),
+            Self::Injector(e) => write!(f, "touch injector failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for AdbError {}
+
+#[derive(Debug)]
+pub struct AdbClient {
+    pub adb_path: String,
+    pub target: String,
+    injector_jar: Option<PathBuf>,
+    injector: Mutex<Option<Injector>>,
+    use_injector: bool,
+    evdev: Option<EvdevTouch>,
+    next_tracking_id: AtomicU32,
+}
+
+impl AdbClient {
+    pub fn new(adb_path: impl Into<String>, target: impl Into<String>) -> Self {
+        Self {
+            adb_path: adb_path.into(),
+            target: target.into(),
+            injector_jar: None,
+            injector: Mutex::new(None),
+            use_injector: false,
+            evdev: None,
+            next_tracking_id: AtomicU32::new(100),
+        }
+    }
+
+    /// Local path of the helper jar built by `injector/build.ps1` / `build.sh`. Required
+    /// for `InputMode::Inject`; `Auto` skips the injector without it.
+    pub fn with_injector_jar(mut self, jar: impl Into<PathBuf>) -> Self {
+        self.injector_jar = Some(jar.into());
+        self
+    }
+
+    pub fn active_evdev(&self) -> Option<&EvdevTouch> {
+        self.evdev.as_ref()
+    }
+
+    pub fn uses_injector(&self) -> bool {
+        self.use_injector
+    }
+
+    fn start_injector(&self) -> Result<(), AdbError> {
+        let jar = self
+            .injector_jar
+            .as_deref()
+            .ok_or_else(|| AdbError::Injector("no injector jar configured".to_string()))?;
+        let inj = Injector::start(&self.adb_path, &self.target, jar).map_err(AdbError::Injector)?;
+        eprintln!("[input] injector ready ({})", inj.touch_device);
+        *self.injector.lock().unwrap_or_else(|e| e.into_inner()) = Some(inj);
+        Ok(())
+    }
+
+    /// Runs a gesture on the injector, restarting it once if the session dropped.
+    fn inject_gesture(&self, pts: &[TimedPoint]) -> Result<GestureReport, AdbError> {
+        let mut last_err = String::new();
+        for attempt in 0..2 {
+            if attempt > 0 {
+                eprintln!("[input] injector error ({last_err}); restarting");
+                let _ = self.connect();
+                self.start_injector()?;
+            }
+            let mut guard = self.injector.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(inj) = guard.as_mut() else {
+                last_err = "not running".to_string();
+                continue;
+            };
+            match inj.gesture(pts) {
+                Ok(report) => return Ok(report),
+                Err(e) => {
+                    last_err = e;
+                    *guard = None;
+                }
+            }
+        }
+        Err(AdbError::Injector(last_err))
+    }
+
+    /// Selects the input transport and logs the choice. Measure it before trusting it
+    /// (see `protocols/validation.md`, "Measure real input timing").
+    pub fn configure_input_mode(&mut self, mode: InputMode) -> Result<(), AdbError> {
+        self.use_injector = false;
+        self.evdev = None;
+        match mode {
+            InputMode::Inject => {
+                self.start_injector()?;
+                self.use_injector = true;
+                eprintln!("[input] mode=inject (app_process, non-root)");
+            }
+            InputMode::Adb => eprintln!("[input] mode=adb (shell input, non-root)"),
+            InputMode::RootEvdev => {
+                let ev = self.detect_root_evdev().ok_or(AdbError::RootUnavailable)?;
+                eprintln!("[input] mode=root-evdev {}", describe_evdev(&ev));
+                self.evdev = Some(ev);
+            }
+            InputMode::Auto => {
+                if self.injector_jar.is_some() {
+                    match self.start_injector() {
+                        Ok(()) => {
+                            self.use_injector = true;
+                            eprintln!("[input] mode=auto -> inject (app_process, non-root)");
+                            return Ok(());
+                        }
+                        Err(e) => eprintln!("[input] injector unavailable ({e}); trying root"),
+                    }
+                }
+                if let Some(ev) = self.detect_root_evdev() {
+                    eprintln!("[input] mode=auto -> root-evdev {}", describe_evdev(&ev));
+                    self.evdev = Some(ev);
+                } else {
+                    eprintln!("[input] mode=auto -> adb (no injector, no root)");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Finds a way to run commands as root: `adb shell` already uid 0, or a working su.
+    pub fn detect_root(&self) -> Option<RootShell> {
+        let is_root = |out: Result<String, AdbError>| out.is_ok_and(|o| o.contains("uid=0("));
+        if is_root(self.shell("id")) {
+            return Some(RootShell { su: None });
+        }
+        SU_CANDIDATES.iter().find_map(|su| {
+            let probe = format!("{} -c id", shell_quote(su));
+            is_root(self.shell(&probe)).then(|| RootShell {
+                su: Some((*su).to_string()),
+            })
+        })
+    }
+
+    /// Runs `cmd` as root and returns stdout.
+    pub fn root_shell(&self, root: &RootShell, cmd: &str) -> Result<String, AdbError> {
+        self.shell(&root.wrap(cmd))
+    }
+
+    fn detect_root_evdev(&self) -> Option<EvdevTouch> {
+        let root = self.detect_root()?;
+        let getevent_out = self.root_shell(&root, "getevent -lp").ok()?;
+        let touch = parse_getevent_touchscreen(&getevent_out)?;
+        let (screen_w, screen_h) = self
+            .shell("wm size")
+            .ok()
+            .and_then(|s| parse_wm_size(&s))
+            .unwrap_or_else(|| {
+                let w = (touch.max_x - touch.min_x + 1).max(1) as u32;
+                let h = (touch.max_y - touch.min_y + 1).max(1) as u32;
+                (w, h)
+            });
+        Some(EvdevTouch {
+            root,
+            device: touch.device,
+            min_x: touch.min_x,
+            max_x: touch.max_x,
+            min_y: touch.min_y,
+            max_y: touch.max_y,
+            screen_w,
+            screen_h,
+        })
+    }
+
+    pub fn connect(&self) -> Result<(), AdbError> {
+        let out = Command::new(&self.adb_path)
+            .args(["connect", &self.target])
+            .output()
+            .map_err(|source| AdbError::Spawn {
+                path: self.adb_path.clone(),
+                source,
+            })?;
+        if !out.status.success() {
+            return Err(AdbError::CommandFailed {
+                status: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// PNG bytes straight from `exec-out` (binary-safe here; never redirect it through a
+    /// PowerShell pipe, which corrupts PNGs).
+    pub fn screencap_png(&self) -> Result<Vec<u8>, AdbError> {
+        let out = Command::new(&self.adb_path)
+            .args(["-s", &self.target, "exec-out", "screencap", "-p"])
+            .output()
+            .map_err(|source| AdbError::Spawn {
+                path: self.adb_path.clone(),
+                source,
+            })?;
+        if !out.status.success() {
+            return Err(AdbError::CommandFailed {
+                status: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        if out.stdout.len() < 8 || &out.stdout[..4] != b"\x89PNG" {
+            return Err(AdbError::InvalidScreencap {
+                len: out.stdout.len(),
+            });
+        }
+        Ok(out.stdout)
+    }
+
+    /// Capture PNG with a single bounded reconnect retry on transient ADB drops.
+    pub fn screencap_png_with_reconnect(&self, backoff: Duration) -> Result<Vec<u8>, AdbError> {
+        match self.screencap_png() {
+            Ok(bytes) => Ok(bytes),
+            Err(err) => {
+                eprintln!("[adb] screencap failed ({err}), attempting single reconnect...");
+                let _ = self.connect();
+                thread::sleep(backoff);
+                self.screencap_png()
+            }
+        }
+    }
+
+    pub fn shell(&self, cmd: &str) -> Result<String, AdbError> {
+        let out = Command::new(&self.adb_path)
+            .args(["-s", &self.target, "shell", cmd])
+            .output()
+            .map_err(|source| AdbError::Spawn {
+                path: self.adb_path.clone(),
+                source,
+            })?;
+        if !out.status.success() {
+            return Err(AdbError::CommandFailed {
+                status: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    /// Current focus classified against the game's package and activities.
+    pub fn focus(&self, package: &str, game_activities: &[&str]) -> Result<Focus, AdbError> {
+        let out = self.shell("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'")?;
+        Ok(parse_focus(&out, package, game_activities))
+    }
+
+    /// Brings the game's task to the front (also how to leave a store redirect).
+    pub fn launch(&self, package: &str) -> Result<(), AdbError> {
+        self.shell(&format!(
+            "monkey -p {} -c android.intent.category.LAUNCHER 1",
+            shell_quote(package)
+        ))?;
+        Ok(())
+    }
+
+    pub fn pidof(&self, package: &str) -> Option<u32> {
+        self.shell(&format!("pidof {}", shell_quote(package)))
+            .ok()?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    }
+
+    /// Installed `versionCode`; key caches and oracle data by it.
+    pub fn version_code(&self, package: &str) -> Option<String> {
+        let out = self
+            .shell(&format!("dumpsys package {}", shell_quote(package)))
+            .ok()?;
+        parse_version_code(&out)
+    }
+
+    /// Plays a timed gesture (first point = down, last = up). The injector honours the
+    /// timeline exactly; slower transports get a time-decimated path. Log the report.
+    pub fn swipe_gesture(&self, pts: &[TimedPoint]) -> Result<GestureReport, AdbError> {
+        let planned_ms = pts.last().map_or(0, |p| u64::from(p.t_ms));
+        if pts.len() >= 2 && self.use_injector {
+            return self.inject_gesture(pts);
+        }
+        let started = Instant::now();
+        self.swipe_points(&decimate(pts, LEGACY_SAMPLE_GAP_MS))?;
+        let wall_ms = started.elapsed().as_millis() as u64;
+        Ok(GestureReport {
+            planned_ms,
+            device_ms: wall_ms,
+            wall_ms,
+        })
+    }
+
+    pub fn tap(&self, x: i32, y: i32) -> Result<(), AdbError> {
+        if self.use_injector {
+            // Deterministic 50-89 ms press so taps are not all identical.
+            let hold = 50 + (x.wrapping_mul(7).wrapping_add(y.wrapping_mul(13))).rem_euclid(40);
+            let p = TimedPoint { x, y, t_ms: 0 };
+            let up = TimedPoint {
+                t_ms: hold as u32,
+                ..p
+            };
+            return self.inject_gesture(&[p, up]).map(|_| ());
+        }
+        if let Some(ev) = &self.evdev {
+            return self.evdev_swipe(ev, &[(x, y)]);
+        }
+        self.shell(&format!("input tap {x} {y}"))?;
+        Ok(())
+    }
+
+    pub fn swipe_points(&self, points: &[(i32, i32)]) -> Result<(), AdbError> {
+        if points.is_empty() {
+            return Ok(());
+        }
+        if points.len() == 1 {
+            return self.tap(points[0].0, points[0].1);
+        }
+        if self.use_injector {
+            let timed: Vec<TimedPoint> = points
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, y))| TimedPoint {
+                    x,
+                    y,
+                    t_ms: i as u32 * 16,
+                })
+                .collect();
+            return self.inject_gesture(&timed).map(|_| ());
+        }
+        if let Some(ev) = &self.evdev {
+            return self.evdev_swipe(ev, points);
+        }
+        let mut parts = Vec::with_capacity(points.len() + 2);
+        let (x0, y0) = points[0];
+        parts.push(format!("input motionevent DOWN {x0} {y0}"));
+        for &(x, y) in &points[1..] {
+            parts.push(format!("input motionevent MOVE {x} {y}"));
+        }
+        let (xn, yn) = points[points.len() - 1];
+        parts.push(format!("input motionevent UP {xn} {yn}"));
+        self.shell(&parts.join(" && "))?;
+        Ok(())
+    }
+
+    fn evdev_swipe(&self, ev: &EvdevTouch, points: &[(i32, i32)]) -> Result<(), AdbError> {
+        let tid = self.next_tracking_id.fetch_add(1, Ordering::Relaxed) % 60_000 + 1;
+        let script = build_evdev_swipe_script(ev, tid, points);
+        self.root_shell(&ev.root, &script)?;
+        Ok(())
+    }
+
+    pub fn keyevent_back(&self) -> Result<(), AdbError> {
+        self.shell("input keyevent 4")?;
+        Ok(())
+    }
+}
+
+fn describe_evdev(ev: &EvdevTouch) -> String {
+    format!(
+        "su={:?} dev={} x=[{}..{}] y=[{}..{}] screen={}x{}",
+        ev.root.su, ev.device, ev.min_x, ev.max_x, ev.min_y, ev.max_y, ev.screen_w, ev.screen_h
+    )
+}
+
+pub fn build_evdev_swipe_script(
+    ev: &EvdevTouch,
+    tracking_id: u32,
+    points: &[(i32, i32)],
+) -> String {
+    if points.is_empty() {
+        return String::new();
+    }
+    let dev = shell_quote(&ev.device);
+    let mut cmds = Vec::with_capacity(points.len() * 4 + 10);
+
+    let x0 = ev.map_x(points[0].0);
+    let y0 = ev.map_y(points[0].1);
+    cmds.push(format!("sendevent {dev} {EV_ABS} {ABS_MT_SLOT} 0"));
+    cmds.push(format!(
+        "sendevent {dev} {EV_ABS} {ABS_MT_TRACKING_ID} {tracking_id}"
+    ));
+    cmds.push(format!("sendevent {dev} {EV_KEY} {BTN_TOUCH} 1"));
+    cmds.push(format!("sendevent {dev} {EV_ABS} {ABS_MT_POSITION_X} {x0}"));
+    cmds.push(format!("sendevent {dev} {EV_ABS} {ABS_MT_POSITION_Y} {y0}"));
+    cmds.push(format!("sendevent {dev} {EV_SYN} {SYN_REPORT} 0"));
+
+    for &(px, py) in &points[1..] {
+        let mx = ev.map_x(px);
+        let my = ev.map_y(py);
+        cmds.push("sleep 0.012".to_string());
+        cmds.push(format!("sendevent {dev} {EV_ABS} {ABS_MT_POSITION_X} {mx}"));
+        cmds.push(format!("sendevent {dev} {EV_ABS} {ABS_MT_POSITION_Y} {my}"));
+        cmds.push(format!("sendevent {dev} {EV_SYN} {SYN_REPORT} 0"));
+    }
+
+    let release_delay = if points.len() == 1 { "0.035" } else { "0.018" };
+    cmds.push(format!("sleep {release_delay}"));
+    cmds.push(format!("sendevent {dev} {EV_ABS} {ABS_MT_TRACKING_ID} -1"));
+    cmds.push(format!("sendevent {dev} {EV_KEY} {BTN_TOUCH} 0"));
+    cmds.push(format!("sendevent {dev} {EV_SYN} {SYN_REPORT} 0"));
+    cmds.join("; ")
+}
+
+pub fn save_failure_artifact(
+    artifacts_dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(artifacts_dir)?;
+    let path = artifacts_dir.join(filename);
+    fs::write(&path, bytes)?;
+    eprintln!("[debug] saved failure artifact to {}", path.display());
+    Ok(path)
+}
+
+pub fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'=')
+        })
+    {
+        return s.to_string();
+    }
+    let escaped = s.replace('\'', "'\"'\"'");
+    format!("'{escaped}'")
+}
+
+pub fn parse_version_code(dumpsys_package: &str) -> Option<String> {
+    dumpsys_package
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("versionCode="))
+        .map(str::to_string)
+}
+
+pub fn parse_getevent_touchscreen(output: &str) -> Option<TouchscreenInfo> {
+    let mut current_dev: Option<String> = None;
+    let mut axis_x: Option<(i32, i32)> = None;
+    let mut axis_y: Option<(i32, i32)> = None;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("add device ") {
+            if let (Some(dev), Some((min_x, max_x)), Some((min_y, max_y))) =
+                (&current_dev, axis_x, axis_y)
+            {
+                return Some(TouchscreenInfo {
+                    device: dev.clone(),
+                    min_x,
+                    max_x,
+                    min_y,
+                    max_y,
+                });
+            }
+            current_dev = rest.split(':').nth(1).map(|s| s.trim().to_string());
+            axis_x = None;
+            axis_y = None;
+        } else if trimmed.contains("ABS_MT_POSITION_X") {
+            axis_x = parse_axis_bounds(trimmed);
+        } else if trimmed.contains("ABS_MT_POSITION_Y") {
+            axis_y = parse_axis_bounds(trimmed);
+        }
+    }
+
+    if let (Some(dev), Some((min_x, max_x)), Some((min_y, max_y))) = (current_dev, axis_x, axis_y) {
+        return Some(TouchscreenInfo {
+            device: dev,
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+        });
+    }
+    None
+}
+
+fn parse_axis_bounds(line: &str) -> Option<(i32, i32)> {
+    let min_val = line
+        .split("min ")
+        .nth(1)
+        .and_then(|s| s.split(',').next())
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(0);
+    let max_val = line
+        .split("max ")
+        .nth(1)?
+        .split(',')
+        .next()?
+        .trim()
+        .parse::<i32>()
+        .ok()?;
+    Some((min_val, max_val))
+}
+
+pub fn parse_wm_size(output: &str) -> Option<(u32, u32)> {
+    let mut physical = None;
+    let mut override_size = None;
+    for line in output.lines() {
+        let Some((label, size_part)) = line.split_once(':') else {
+            continue;
+        };
+        let mut parts = size_part.trim().split('x');
+        if let (Some(w), Some(h)) = (parts.next(), parts.next()) {
+            if let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>()) {
+                if label.to_ascii_lowercase().contains("override") {
+                    override_size = Some((w, h));
+                } else if physical.is_none() {
+                    physical = Some((w, h));
+                }
+            }
+        }
+    }
+    override_size.or(physical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_input_mode_is_auto_and_modes_parse() {
+        assert_eq!(InputMode::default(), InputMode::Auto);
+        assert_eq!("adb".parse::<InputMode>(), Ok(InputMode::Adb));
+        assert_eq!("inject".parse::<InputMode>(), Ok(InputMode::Inject));
+        assert_eq!("root-evdev".parse::<InputMode>(), Ok(InputMode::RootEvdev));
+        assert_eq!("auto".parse::<InputMode>(), Ok(InputMode::Auto));
+        assert!("unknown".parse::<InputMode>().is_err());
+    }
+
+    #[test]
+    fn classifies_focus_game_ad_and_external() {
+        let pkg = "com.example.game";
+        let acts = ["UnityPlayer"];
+        let game = "  mCurrentFocus=Window{1 u0 com.example.game/com.google.firebase.MessagingUnityPlayerActivity}\n  mFocusedApp=ActivityRecord{2 u0 com.example.game/com.google.firebase.MessagingUnityPlayerActivity t19}";
+        assert_eq!(parse_focus(game, pkg, &acts), Focus::Game);
+        let ad = "  mCurrentFocus=Window{9fa u0 com.example.game/com.unity3d.ads.adplayer.FullScreenWebViewDisplay}\n  mFocusedApp=ActivityRecord{495 u0 com.example.game/com.unity3d.ads.adplayer.FullScreenWebViewDisplay t19}";
+        assert_eq!(
+            parse_focus(ad, pkg, &acts),
+            Focus::GameAd("com.unity3d.ads.adplayer.FullScreenWebViewDisplay".into())
+        );
+        let store = "  mCurrentFocus=Window{add u0 com.android.vending/com.google.android.finsky.unauthenticated.activity.UnauthenticatedMainActivity}";
+        assert!(
+            matches!(parse_focus(store, pkg, &acts), Focus::External(c) if c.starts_with("com.android.vending/"))
+        );
+        assert_eq!(
+            parse_focus("  mCurrentFocus=null", pkg, &acts),
+            Focus::Unknown
+        );
+    }
+
+    #[test]
+    fn parses_version_code() {
+        let out = "    versionCode=300871 minSdk=23 targetSdk=34\n    versionName=3.0.8";
+        assert_eq!(parse_version_code(out).as_deref(), Some("300871"));
+        assert_eq!(parse_version_code("nothing"), None);
+    }
+
+    #[test]
+    fn root_shell_wraps_and_quotes() {
+        let su = RootShell {
+            su: Some("/system/xbin/mu_bak".to_string()),
+        };
+        assert_eq!(su.wrap("id"), "/system/xbin/mu_bak -c id");
+        assert_eq!(
+            su.wrap("cat /data/data/x/files/a b"),
+            "/system/xbin/mu_bak -c 'cat /data/data/x/files/a b'"
+        );
+        let shell_root = RootShell { su: None };
+        assert_eq!(
+            shell_root.wrap("echo 'hi'"),
+            "sh -c 'echo '\"'\"'hi'\"'\"''"
+        );
+    }
+
+    #[test]
+    fn parses_getevent_with_min_max_and_prefers_override_wm_size() {
+        let sample = "\
+add device 1: /dev/input/event5
+  name:     \"nemuVM Virtual Joystick\"
+add device 2: /dev/input/event4
+  name:     \"nemuVM Virtual Input\"
+  events:
+    ABS (0003): ABS_MT_SLOT           : value 1, min 0, max 31, fuzz 0, flat 0, resolution 0
+                ABS_MT_POSITION_X     : value 0, min 10, max 549, fuzz 0, flat 0, resolution 0
+                ABS_MT_POSITION_Y     : value 0, min 0, max 959, fuzz 0, flat 0, resolution 0
+";
+        assert_eq!(
+            parse_getevent_touchscreen(sample),
+            Some(TouchscreenInfo {
+                device: "/dev/input/event4".to_string(),
+                min_x: 10,
+                max_x: 549,
+                min_y: 0,
+                max_y: 959,
+            })
+        );
+        assert_eq!(
+            parse_wm_size("Physical size: 1080x1920\nOverride size: 540x960\n"),
+            Some((540, 960))
+        );
+    }
+
+    #[test]
+    fn maps_axis_with_clamping_and_edge_precision() {
+        let ev = EvdevTouch {
+            root: RootShell {
+                su: Some("/system/xbin/mu_bak".to_string()),
+            },
+            device: "/dev/input/event4".to_string(),
+            min_x: 0,
+            max_x: 32767,
+            min_y: 100,
+            max_y: 1100,
+            screen_w: 540,
+            screen_h: 960,
+        };
+        assert_eq!(ev.map_x(-20), 0);
+        assert_eq!(ev.map_x(0), 0);
+        assert_eq!(ev.map_x(539), 32767);
+        assert_eq!(ev.map_x(999), 32767);
+        assert_eq!(ev.map_y(0), 100);
+        assert_eq!(ev.map_y(959), 1100);
+    }
+
+    #[test]
+    fn quotes_shell_strings_safely() {
+        assert_eq!(shell_quote("/system/xbin/mu_bak"), "/system/xbin/mu_bak");
+        assert_eq!(shell_quote("ls -la"), "'ls -la'");
+        assert_eq!(shell_quote("echo 'hi'"), "'echo '\"'\"'hi'\"'\"''");
+    }
+
+    #[test]
+    fn builds_mt_protocol_b_script() {
+        let ev = EvdevTouch {
+            root: RootShell { su: None },
+            device: "/dev/input/event4".to_string(),
+            min_x: 0,
+            max_x: 539,
+            min_y: 0,
+            max_y: 959,
+            screen_w: 540,
+            screen_h: 960,
+        };
+        let script = build_evdev_swipe_script(&ev, 101, &[(10, 20), (50, 80)]);
+        assert!(script.contains("sendevent /dev/input/event4 3 47 0"));
+        assert!(script.contains("sendevent /dev/input/event4 3 57 101"));
+        assert!(script.contains("sendevent /dev/input/event4 1 330 1"));
+        assert!(script.contains("sendevent /dev/input/event4 3 53 10"));
+        assert!(script.contains("sendevent /dev/input/event4 3 54 80"));
+        assert!(script.contains("sendevent /dev/input/event4 3 57 -1"));
+        assert!(script.contains("sendevent /dev/input/event4 1 330 0"));
+    }
+}

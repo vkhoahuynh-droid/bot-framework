@@ -1,0 +1,7 @@
+# Exclude large/noisy directories from broad grep and repo indexing
+data/
+artifacts/
+legacy-bot/
+__pycache__/
+templates/**/target/
+templates/**/injector/build/

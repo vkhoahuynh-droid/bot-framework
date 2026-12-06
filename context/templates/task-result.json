@@ -1,0 +1,16 @@
+{
+  "task_id": "TASK-001",
+  "status": "blocked",
+  "confirmed_findings": [],
+  "root_causes": [],
+  "changed_paths": [],
+  "evidence_refs": [],
+  "check_receipts": [],
+  "checks_not_run": [],
+  "failure_signature": null,
+  "coverage_gaps": [],
+  "blockers": [],
+  "next_action": "",
+  "role_instructions_loaded": null,
+  "context_rotation_pending": null
+}

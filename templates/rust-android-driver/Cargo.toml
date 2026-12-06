@@ -1,0 +1,7 @@
+[package]
+name = "android-driver-starter"
+version = "0.1.0"
+edition = "2021"
+description = "Opt-in, zero-dependency Android bot starter: injector/evdev/adb input, focus and ad handling, self-recording, root data oracle, humanizer"
+
+[dependencies]

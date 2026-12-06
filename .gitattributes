@@ -1,0 +1,6 @@
+# Keep LF everywhere (build.sh and device-side scripts break with CRLF).
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.png binary
+*.jar binary
+*.7z binary

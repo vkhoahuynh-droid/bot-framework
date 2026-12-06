@@ -1,0 +1,27 @@
+{
+  "task_id": "TASK-001",
+  "workspace_root": ".",
+  "bootstrap_instructions": [
+    "EXECUTOR.md",
+    "ENGINEERING.md"
+  ],
+  "objective": "",
+  "mode": "repair",
+  "allowed_paths": [],
+  "read_only_paths": [
+    "legacy-bot/",
+    "data/app/game/",
+    "data/data/game/"
+  ],
+  "protocols": [],
+  "evidence_refs": [],
+  "dependencies": [],
+  "acceptance_criteria": [],
+  "required_checks": [],
+  "resource_budget": {
+    "heavy_commands_in_parallel": 1,
+    "cargo_build_jobs": 2,
+    "timeout_seconds_per_check": 900
+  },
+  "correction_attempt": 0
+}

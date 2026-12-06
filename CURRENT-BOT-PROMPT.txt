@@ -1,0 +1,8 @@
+Follow AGENTS.md and activate Full Maintenance Mode (`protocols/modes.md` -> Full maintenance) for my existing puzzle-solving bot. Freeze feature development.
+
+Objective:
+1. Inspect the current project, working tree, relevant `context/` files, and existing tests to establish a baseline before editing; preserve my existing changes.
+2. Audit for confirmed bugs, regressions, incorrect solver logic, illegal moves, missed solutions, stale/corrupted state, timing issues, duplicate/conflicting implementations, dead code, and unnecessary complexity.
+3. Verify game mechanics on demand against `data/app/game/` and `data/data/game/` per `ENGINEERING.md` (reuse cached/verified evidence before reanalyzing).
+4. Summarize findings, root causes, and the repair plan briefly, then apply targeted fixes, add focused regression tests for confirmed bugs, and verify solver correctness against game rules (normal, boundary, invalid, and unsolvable cases).
+5. Run all mandatory checks (`protocols/validation.md`), review the final diff, update affected `context/` records, and report bugs fixed, files changed, exact checks/results, and remaining risks.

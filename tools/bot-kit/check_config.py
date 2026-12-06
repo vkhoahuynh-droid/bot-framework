@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Static check of kit role settings. Does not establish live client enforcement."""
+import json
+from pathlib import Path
+import re
+import shutil
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+REQUIRED_FILES = (
+    'AGENTS.md',
+    'EXECUTOR.md',
+    'ENGINEERING.md',
+    '.gitignore',
+    '.ignore',
+    'protocols/modes.md',
+    'protocols/orchestration.md',
+    'protocols/context-lifecycle.md',
+    'protocols/validation.md',
+    'context/INDEX.md',
+    'context/orchestrator-checkpoint.md',
+    'context/executor-checkpoint.md',
+    '.agents/skills/android-rea/SKILL.md',
+    '.agents/skills/solver-verification/SKILL.md',
+    '.agents/skills/bot-maintenance/SKILL.md',
+    '.agents/skills/bot-migration/SKILL.md',
+)
+
+
+def check_links(issues):
+    """Verify referenced protocols/*.md and context/*.md files exist in the kit."""
+    pattern = re.compile(r'\b((?:protocols|context)/[A-Za-z0-9_.-]+\.md)\b')
+    scan_files = list(ROOT.glob('*.md')) + list(ROOT.glob('*.txt'))
+    scan_files += list((ROOT / 'protocols').glob('*.md'))
+    scan_files += list((ROOT / 'context').glob('*.md'))
+    scan_files += list((ROOT / '.agents').rglob('*.md'))
+    for path in scan_files:
+        text = path.read_text(encoding='utf-8')
+        for match in sorted(set(pattern.findall(text))):
+            if not (ROOT / match).is_file():
+                issues.append(f'Broken reference in {path.relative_to(ROOT)}: {match}')
+
+
+def main():
+    try:
+        import tomllib
+    except ImportError:
+        print('Static TOML check requires Python 3.11+. Other kit helpers use 3.9+.')
+        return 2
+    issues = []
+    try:
+        cfg = tomllib.loads((ROOT / '.codex/config.toml').read_text(encoding='utf-8'))
+        worker = tomllib.loads((ROOT / '.codex/agents/executor.toml').read_text(encoding='utf-8'))
+        cc = json.loads((ROOT / '.claude/settings.json').read_text(encoding='utf-8'))
+        for name, actual, expected in (
+            ('Codex model', cfg.get('model'), 'gpt-6.2-sol'),
+            ('Codex effort', cfg.get('model_reasoning_effort'), 'medium'),
+            ('Codex agents enabled', cfg.get('agents', {}).get('enabled'), True),
+            ('Codex thread limit', cfg.get('agents', {}).get('max_concurrent_threads_per_session'), 1),
+            ('Codex worker model', worker.get('model'), 'gpt-6.2-sol'),
+            ('Codex worker effort', worker.get('model_reasoning_effort'), 'low'),
+            ('Claude worker cap', cc.get('env', {}).get('CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS'), '1'),
+            ('Claude depth cap', cc.get('env', {}).get('CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH'), '1'),
+            ('Claude teams', cc.get('env', {}).get('CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS'), '0'),
+            ('Claude fork', cc.get('env', {}).get('CLAUDE_CODE_FORK_SUBAGENT'), '0'),
+        ):
+            if actual != expected:
+                issues.append(f'{name}: expected {expected!r}, got {actual!r}')
+        if cc.get('agent') not in (None, 'orchestrator'):
+            issues.append(f"Claude main role: expected None or 'orchestrator', got {cc.get('agent')!r}")
+        for req_file in REQUIRED_FILES:
+            if not (ROOT / req_file).is_file():
+                issues.append(f'Missing required file: {req_file}')
+        check_links(issues)
+        for label, body in (('Codex executor', worker.get('developer_instructions', '')),
+                            ('Claude executor', (ROOT / '.claude/agents/executor.md').read_text(encoding='utf-8'))):
+            if not all(p in body for p in ('EXECUTOR.md', 'ENGINEERING.md')):
+                issues.append(f'{label} missing canonical role references')
+        # These kit frontmatter fields use simple one-line scalars only.
+        for role, model in [('orchestrator', 'opus'), ('executor', 'sonnet')]:
+            lines = (ROOT / f'.claude/agents/{role}.md').read_text(encoding='utf-8').splitlines()
+            if not lines or lines[0] != '---' or '---' not in lines[1:]:
+                raise ValueError(f'Missing {role} frontmatter')
+            end = lines.index('---', 1)
+            fields = dict(line.split(': ', 1) for line in lines[1:end] if ': ' in line)
+            if fields.get('model') != model or fields.get('effort') != 'medium':
+                issues.append(f'Claude {role} model/effort mismatch')
+            tools = fields.get('tools', '').split(', ')
+            if role == 'executor' and any(t.startswith(('Agent', 'Task', 'SendMessage')) for t in tools):
+                issues.append('Claude executor has delegation tool')
+            if role == 'orchestrator' and ('Agent(executor)' not in tools or 'SendMessage' not in tools or any(t.startswith('Agent') and t != 'Agent(executor)' for t in tools)):
+                issues.append('Claude main role delegation allowlist differs')
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        issues.append(str(e))
+    print(json.dumps({'static_pass': not issues, 'issues': issues,
+                      'executables_on_path': {x: bool(shutil.which(x)) for x in ('codex', 'claude', 'agy', 'rea', 'rtk', 'cargo')},
+                      'live_enforcement': 'not_verified',
+                      'antigravity': 'Manually select native Orchestrator (Neon), Medium if available, Hydrogen native executor.'}, indent=2))
+    return 1 if issues else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

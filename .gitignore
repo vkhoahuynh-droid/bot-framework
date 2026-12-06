@@ -1,0 +1,8 @@
+# Local game inputs, validation logs, build outputs, and cache (never commit)
+data/
+artifacts/
+__pycache__/
+*.pyc
+.bot-kit-cache/
+templates/**/target/
+templates/**/injector/build/

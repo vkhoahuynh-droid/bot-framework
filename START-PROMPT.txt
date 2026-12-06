@@ -1,0 +1,9 @@
+Follow AGENTS.md. Automatically select the appropriate operating mode and load only relevant protocols.
+
+Use REA CLI on demand for Android game analysis, persistent evidence caching to avoid redundant investigations, and RTK for supported testing and development commands.
+
+Prioritize solver correctness, reliability, stability, minimal code complexity, and token efficiency.
+
+Perform all applicable validation, including mandatory Clippy for Rust. Recover raw diagnostics when necessary. Never sacrifice correctness or testing coverage to reduce token consumption.
+
+Use the two-role policy in AGENTS.md: the main orchestrator delegates to one persistent executor only, reusing its native ID when supported. In Antigravity use native Orchestrator mode without custom subagents. No extra agents or nested delegation.

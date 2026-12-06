@@ -1,0 +1,10 @@
+{
+  "platform": null,
+  "orchestrator_session_id": null,
+  "executor_agent_id": null,
+  "executor_status": "not_started",
+  "current_task_id": null,
+  "correction_attempts": 0,
+  "last_verified_at": null,
+  "notes": "Template. Native IDs are local to the originating client/session. Not a process lock."
+}
