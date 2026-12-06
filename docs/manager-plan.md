@@ -24,6 +24,8 @@ Bot repos (Fillwords, ...) ──CI──▶ GitHub Releases (beta / stable)
 | Fix-loop trigger | GitHub Issues labelled `bot-failure` act as the queue, and a T3 Code scheduled task handles them. There is no direct inbound call into T3 Code. |
 
 ## Phases
+Run each phase in its own new session (T3 thread). That session reads this file first. When the phase is done, it updates its status line below and commits.
+
 0. **Contract (framework).** Covers the `bot.json` manifest, the run protocol and a device transport trait in `templates/rust-android-driver`. The manifest holds the game package and versionCodes, platforms, whether root is needed, a file per platform, SHA-256 checksums and the minimum manager version. The run protocol defines standard arguments, JSON-line events on stdout, exit codes and `report.json`. The transport trait has an adb-from-PC implementation and an on-device local shell implementation. Fillwords is updated to the contract and becomes the first bot.
 1. **Release pipeline.** Give Fillwords its own private repo. GitHub Actions builds the Windows exe, the Android aarch64 binary, the injector jar, the manifest and checksums, and publishes a Release. Beta and stable channels.
 2. **Windows manager MVP (Rust).** Finds devices and detects root. Downloads and verifies releases, switches versions atomically and keeps the previous one for rollback. Runs bots under a watchdog, several devices in parallel and on schedules, and collects reports and `artifacts/unknown/`.
