@@ -1,6 +1,6 @@
 # Bot Manager plan
 
-Status: Phases 0–4 completed 2026-12-06 (all planned phases done). Decisions recorded 2026-12-06.
+Status: Phases 0–4 completed 2026-12-06. Phases 5–6 (iOS) added 2026-12-07. Decisions recorded 2026-12-06, and the iOS decision changed 2026-12-07.
 
 ## Goal
 Managers run bots built with this framework. A Windows manager drives Android devices, rooted or not, over adb. An Android manager runs on the phone itself, rooted or not. Managers install and update bots from GitHub Releases, report failures to a T3 Code fix loop, and pick up fixed versions after they are promoted.
@@ -20,7 +20,7 @@ Bot repos (Fillwords, ...) ──CI──▶ GitHub Releases (beta / stable)
 | Deployment gate | Agent fixes publish **beta** pre-releases only. The user promotes to **stable**. Managers run stable unless a device opts into beta. |
 | Android non-root | Shizuku is acceptable (shell-level rights for the `app_process` injector and screencap). Accessibility service is only a fallback. |
 | Manager credentials | A fine-grained GitHub token per manager: read releases and write issues on bot repos only. Nothing broader on devices. |
-| iOS | **Unsupported for now.** No WebDriverAgent or jailbreak work. |
+| iOS | **Supported on stock iPhones from the Windows manager (changed 2026-12-07).** <br>**Input:** stock iOS has no adb-like input service. The only signing-free routes are iPhone Mirroring, which needs a Mac, and a HID mouse board, which needs hardware, and the user has neither. So input goes through a **preinstalled WebDriverAgent (WDA)**. <br>**Build and signing:** a GitHub macOS runner builds WDA unsigned. The user signs it on Windows with a **free Apple ID**, which expires every 7 days. <br>**Host:** Windows only, with no Mac. Needs iOS 18+ and Developer Mode. <br>**Out of scope:** jailbreak, an on-device iOS manager, a macOS host and HID boards. iOS bots are vision-only: no injector, no memory oracle and no private config. |
 | Fix-loop trigger | GitHub Issues labelled `bot-failure` act as the queue, and a T3 Code scheduled task handles them. There is no direct inbound call into T3 Code. |
 
 ## Phases
@@ -86,6 +86,42 @@ Run each phase in its own new session (T3 thread). That session reads this file 
      - Exec of a bundled bot from `nativeLibraryDir`.
      - The GitHub write path.
    - Follow-up: Fillwords' `shells` should add `"direct"`, so root runs avoid `--shell su`.
+5. **iOS support: contract, WDA transport and Windows manager.** Goal: a Windows PC runs vision-only bots on stock iPhones over USB, through a preinstalled WebDriverAgent signed with a free Apple ID. The user's reference was a third-party guide whose Windows route (Appium with a preinstalled WDA and a RemoteXPC tunnel) shows that the path is viable. Copy no code or links from it, and don't require Appium.
+   **Status: not started.**
+   - **Host tooling (spike first).** Choose and pin one Windows-capable device stack for: device list and pairing, iOS 17+/18 tunnel, port forwarding, launching the preinstalled WDA runner, app list and versions, app launch, developer disk image mount, and provisioning-profile expiry.
+     - Default candidate: **go-ios**, a single MIT binary. Its userspace tunnel may avoid an admin prompt; verify that.
+     - Fallback: pymobiledevice3, or Appium's `appium-ios-remotexpc`.
+     - Record the choice and the evidence in `protocols/ios-host.md`.
+     - If any step needs admin or WinTun, say so before running it. The UAC prompt only appears in the taskbar.
+   - **WDA build.** Add a `workflow_dispatch`-only GitHub Actions workflow on a macOS runner in this repo.
+     - Build appium/WebDriverAgent at a pinned tag with `build-for-testing` and code signing off.
+     - Package `WebDriverAgentRunner-Runner.app` as an unsigned IPA. Follow the official "preinstalled WDA for real devices" rules, including removing the incompatible embedded XCTest frameworks.
+     - Publish it with a SHA-256 to a private release.
+     - Document the user's Windows signing steps with a free Apple ID in `docs/ios-setup.md`: Sideloadly or an equivalent, Developer Mode, trust, and the free-account limits (7 days, 3 apps, 10 app IDs per week). Never handle Apple credentials.
+   - **Contract.**
+     - Add platform `windows-ios` to `protocols/bot-contract.md` and to `release_manifest.py` (with tests).
+     - iOS games need an `ios` manifest object: `bundleId`, and the validated `bundleVersions` (`CFBundleVersion` strings), because `package` and `versionCodes` are Android-only.
+     - Run args: `--device <udid>`, `--wda-url <http://127.0.0.1:port>`, and `--ios-tool <path>` where needed. `--input-mode` gains `wda`. On `windows-ios`, `root` is ignored, and `--allow-untested-version` applies to `bundleVersions`.
+     - Keep `schema` and `protocol` at 1 if older managers stay safe: they must keep loading a manifest that also lists `windows-ios` and use their own platform. Otherwise bump them, and say why.
+     - Events and `report.json` are unchanged. `transport` becomes `wda:<udid>`, and `version_code` carries the bundle version.
+   - **Template (`templates/rust-android-driver`).** `DeviceTransport` is shell-based, so don't force iOS into it.
+     - Add a narrow game-device trait (screenshot PNG, tap, held multi-point drag, foreground app, launch app, installed version) with implementations for the Android device and an `IosWdaDevice`.
+     - `IosWdaDevice` is a minimal WDA HTTP client: a session, `/screenshot`, W3C actions, and pixel-to-point scaling from the measured screenshot and window size, never an assumed scale of 1. Prefer blocking `std` plus a small HTTP dependency the template already allows.
+     - Add a `contract_bot` iOS path and unit tests against a stub WDA server.
+   - **Windows manager (`managers/windows`).**
+     - Discover iPhones next to adb devices, through the pinned tool.
+     - `ios doctor` checks pairing, Developer Mode, the DDI, the tunnel, whether WDA is installed, WDA signing expiry, and the `/status` response.
+     - Keep the tunnel and forwarding alive for each device, and restart them with backoff.
+     - Before each run, check the bundle version against `bundleVersions`.
+     - Signing expiry: warn 24 h ahead. On expiry, pause that phone and open a `needs-human` issue, never `bot-failure`, because expiry is not a bot bug. Treat expiry as the neutral `device` outcome in the health gate.
+     - Download, verify and switch `windows-ios` releases with the existing store and rollback.
+     - Config: an `ios` section with the tool path, a port range, and the WDA bundle id and suffix as installed.
+   - **Verification.** Unit tests for everything. A stub-WDA integration test runs `contract_bot` end to end through the manager. A live check runs only if the user has a signed WDA on a phone. Otherwise, report it as pending, as earlier phases did. The Android manager is unchanged.
+6. **First iOS bot (Fillwords) and live run.** Depends on Phase 5 and on the user having signed WDA on an iPhone.
+   - First confirm that the game exists on iOS, and get its bundle id.
+   - Add a `windows-ios` build to Fillwords. It uses vision only: no level-pack oracle unless the levels can be read without root. Add `bundleVersions` to `bot.json`, and extend release CI.
+   - Do a supervised live run under the manager. Then do one deliberate signing-expiry drill to verify the pause and the `needs-human` path.
+   **Status: not started.**
 
 ## Risks
 - Unattended play on real accounts can break a game's terms of service and get accounts banned. Human-like timing reduces this risk but does not remove it.
