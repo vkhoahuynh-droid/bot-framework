@@ -307,12 +307,15 @@ object BotArgs {
         assets: List<Pair<String, String>>,
         persistent: Pair<String, String>?,
         extraArgs: List<String>,
+        targetLevel: Long? = null,
     ): List<String> {
         val a = mutableListOf("--platform", Manifest.PLATFORM, "--device", "local")
         a += shell.args
         inputMode?.let { a += listOf("--input-mode", it) }
         a += listOf("--artifacts", remoteRunDir, "--report", "$remoteRunDir/${Runner.REPORT_FILE}")
         maxLevels?.let { a += listOf("--max-levels", it.toString()) }
+        // Only when set: bots built before the flag existed reject it as unknown.
+        targetLevel?.takeIf { it > 0 }?.let { a += listOf("--target-level", it.toString()) }
         if (allowUntested) a += "--allow-untested-version"
         for ((flag, path) in assets) a += listOf(flag, path)
         persistent?.let { a += listOf(it.first, it.second) }

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Bot Manager</string>
+    <string name="app_name">Orbit Browser</string>
     <string name="channel_name">Bot runs</string>
     <string name="stop">Stop</string>
 </resources>

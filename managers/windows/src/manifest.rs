@@ -21,6 +21,7 @@ pub const MANAGER_FLAGS: &[&str] = &[
     "--input-mode",
     "--artifacts",
     "--max-levels",
+    "--target-level",
     "--report",
     "--allow-untested-version",
     "--help",

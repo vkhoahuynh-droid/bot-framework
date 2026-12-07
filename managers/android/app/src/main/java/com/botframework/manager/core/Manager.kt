@@ -60,6 +60,8 @@ class Manager(
     private val device: DeviceInfo,
     private val bundled: BundledProvider = BundledProvider { null },
     private val log: (String) -> Unit = {},
+    /** Lists the token's repositories for [discoverBots] (the GitHub client; null in setups without one). */
+    private val repos: RepoLister? = null,
 ) {
     val store = Store(dataDir, MANAGER_VERSION, config.healthCheck)
     val collector = Collector(dataDir)
@@ -84,6 +86,16 @@ class Manager(
                 Triple(bot.name, e.text, false)
             }
         }
+    }
+
+    /**
+     * Finds bots in the repositories the token can read and merges new ones into a copy of the
+     * config (existing bots keep all their settings). The caller saves [DiscoveryResult.config].
+     */
+    fun discoverBots(): DiscoveryResult {
+        val lister = repos ?: fail("bot discovery needs a GitHub token (Settings)")
+        val src = source ?: fail("no release source configured")
+        return Discovery.discover(config, lister, src, MANAGER_VERSION, log).also { log("[discover] ${it.summary()}") }
     }
 
     fun installedFor(bot: BotConfig): Installed =
@@ -154,6 +166,7 @@ class Manager(
             files.mkdirs(remoteRun)
             val args = BotArgs.build(
                 run.shell, bot.inputMode, remoteRun, config.maxLevelsFor(bot), run.allowUntested, staged.assets, persistent, bot.extraArgs,
+                targetLevel = bot.targetLevel,
             )
             val spec = RunSpec(staged.exe, args, localRun, config.maxRunSecsFor(bot) * 1000, config.stallTimeoutSecsFor(bot) * 1000)
             Runner.run(spec, { files.start(LaunchSpec(remoteRun, it.program, it.args)) }, cancel) { line, ev ->

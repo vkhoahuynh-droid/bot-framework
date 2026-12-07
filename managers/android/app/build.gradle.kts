@@ -8,7 +8,8 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.botframework.manager"
+        // Installed as "Orbit Browser"; `namespace` (Kotlin packages, R, BuildConfig) stays.
+        applicationId = "com.orbit.browser"
         minSdk = 26
         targetSdk = 35
         versionCode = 1

@@ -162,6 +162,9 @@ pub struct BotConfig {
     pub persistent_data_dir: Option<String>,
     #[serde(default)]
     pub max_levels: Option<u64>,
+    /// In-game level to reach and stop at (`--target-level`); `0` or absent means none.
+    #[serde(default)]
+    pub target_level: Option<u32>,
     #[serde(default)]
     pub input_mode: Option<String>,
     #[serde(default = "default_max_run")]
@@ -523,6 +526,27 @@ mod tests {
         );
         assert!(cfg.fix_loop.diagnostics_repo.is_some());
         assert_eq!(cfg.health_check, HealthCheckConfig::default());
+        assert_eq!(fw.target_level, Some(0), "0 in the example means no target");
+    }
+
+    #[test]
+    fn target_level_parses_and_is_manager_owned() {
+        let cfg = Config::parse(r#"{"bots":[{"name":"a","repo":"o/a","target_level":331}]}"#)
+            .expect("cfg");
+        assert_eq!(cfg.bots[0].target_level, Some(331));
+        let none = Config::parse(r#"{"bots":[{"name":"a","repo":"o/a"}]}"#).expect("cfg");
+        assert_eq!(none.bots[0].target_level, None);
+        for bad in [
+            r#"{"bots":[{"name":"a","repo":"o/a","target_level":-1}]}"#,
+            r#"{"bots":[{"name":"a","repo":"o/a","target_level":"331"}]}"#,
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        let err = Config::parse(
+            r#"{"bots":[{"name":"a","repo":"o/a","extra_args":["--target-level=5"]}]}"#,
+        )
+        .expect_err("extra_args may not set --target-level");
+        assert!(err.contains("--target-level"), "{err}");
     }
 
     #[test]

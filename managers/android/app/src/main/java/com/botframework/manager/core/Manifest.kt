@@ -115,7 +115,7 @@ data class Manifest(
         /** Flags the manager sets itself; an asset may not take them over. */
         val MANAGER_FLAGS = listOf(
             "--platform", "--device", "--adb", "--shell", "--su", "--rish", "--input-mode",
-            "--artifacts", "--max-levels", "--report", "--allow-untested-version", "--help", "--version",
+            "--artifacts", "--max-levels", "--target-level", "--report", "--allow-untested-version", "--help", "--version",
         )
 
         fun parse(bytes: ByteArray): Manifest = try {

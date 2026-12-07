@@ -113,11 +113,20 @@ The manager runs `<platform file> [standard args] [asset args]`. Paths are absol
 | `--injector-jar <path>` | None | Local `bot-inject.jar` (the manifest asset `injector`). |
 | `--artifacts <dir>` | `artifacts` | Evidence directory (see Artifacts). |
 | `--max-levels <n>` | No limit | Stop after `n` levels. `0` also means no limit. |
+| `--target-level <n>` | No target | Stop once the game's in-game level reaches `n` (see below). `0` also means no target. |
 | `--report <path>` | `<artifacts>/report.json` | Where to write the report. |
 | `--allow-untested-version` | Off | Run on a `versionCode` that is not in the manifest. |
 | `--help`, `--version` | | Print to stderr and exit 0. |
 
 Bots may accept extra flags of their own. Managers only pass the flags above.
+
+`--target-level <n>` (template: `RunArgs::target_level`, `RunArgs::target_reached`):
+- **Meaning.** The "current level" is the level number the game shows for the level it would play next. The target is reached when the current level is `>= n`. So `--target-level 331` plays up to and including level 330 and stops with level 331 on screen, unplayed.
+- **When to check.** Once before playing the first level, and again after every completed level. If the game is already at or past `n`, the bot plays nothing and exits right away.
+- **How to stop.** Log the reason on stderr, write the report and exit `0` (`ok`). It is a normal completion, like `--max-levels`. If both flags are given, whichever is reached first stops the run.
+- **`level_done.label`.** A bot that supports the flag puts the in-game number of the level it just completed in `label` (for example `"330"`).
+- **No level number.** A bot that cannot read the in-game level must not play blind. Before playing, it emits an `error` event with code `target_level_unavailable`. It then exits `6` (`root_required`) if reading the level needs root that is missing, and `2` (`bad_args`) otherwise.
+- **Older bots.** Bots built before this flag existed treat it as an unknown option. Managers pass it only when it is set (`> 0`).
 
 ### stdout: JSON-line events
 
@@ -132,7 +141,7 @@ stdout carries only events: one compact JSON object per line, UTF-8, flushed aft
 | Event | Extra fields | When |
 | --- | --- | --- |
 | `started` | `protocol`, `bot`, `version`, `platform`, `device`, `transport` (`adb:<serial>`, `local:su`...), `package`, `version_code` (int or null), `input_mode` (the mode actually in use, never `auto`), `root` (bool), `max_levels` (int or null), `pid` | Once, after the device is reachable and the input mode is chosen. |
-| `level_done` | `level` (count of levels done in this run, starting at 1), `label` (in-game level id or null), `duration_ms` | After each completed level or round. |
+| `level_done` | `level` (count of levels done in this run, starting at 1), `label` (in-game number of the level just completed, as a string, or null if unknown), `duration_ms` | After each completed level or round. |
 | `ad_closed` | `activity`, `elapsed_ms` | An ad or store redirect was handled and the game has focus again. |
 | `unknown_recorded` | `reason`, `path`, `detail` | The bot saved evidence of something it did not understand. |
 | `stuck` | `stage`, `reason`, `elapsed_ms`, `attempts` | No progress was detected. The run may still recover. |
@@ -163,7 +172,7 @@ All human-readable logging goes to stderr, unbuffered or flushed (`eprintln!`), 
 
 | Code | Name | Meaning |
 | --- | --- | --- |
-| 0 | `ok` | Run completed: `--max-levels` reached, or the game has no more levels. |
+| 0 | `ok` | Run completed: `--max-levels` or `--target-level` reached, or the game has no more levels. |
 | 1 | `error` | Unexpected runtime failure: a bug, an I/O error, the report could not be written. |
 | 2 | `bad_args` | Bad CLI arguments or bot configuration. |
 | 3 | `device` | Device or transport unusable: adb missing, device offline, screencap still failing after the reconnect retry, su or rish cannot start. |

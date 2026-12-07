@@ -69,6 +69,35 @@ private class MiniHttp(private val handle: (Req) -> Resp) : AutoCloseable {
 }
 
 class GitHubClientTest {
+    @Test
+    fun listReposPagesWithTheTokenAndNeedsOne() {
+        val seen = Collections.synchronizedList(mutableListOf<String>())
+        MiniHttp { req ->
+            seen += "${req.path}?${req.query} auth=${req.headers["authorization"]}"
+            if (req.path != "/user/repos") MiniHttp.Resp(404) else {
+                val page = req.query?.split('&')?.firstOrNull { it.startsWith("page=") }?.removePrefix("page=")?.toInt() ?: 1
+                val count = if (page == 1) 100 else 1
+                val items = (1..count).joinToString(",") { """{"full_name":"me/r$page-$it","archived":${it == 1}}""" }
+                MiniHttp.Resp(200, "[$items]".toByteArray())
+            }
+        }.use { api ->
+            val repos = GitHubClient(api.base, TOKEN).listRepos()
+            assertEquals(101, repos.size)
+            assertEquals(RepoInfo("me/r1-1", archived = true), repos[0])
+            assertEquals(RepoInfo("me/r2-1", archived = true), repos[100])
+            assertEquals(listOf(
+                "/user/repos?per_page=100&sort=updated&page=1 auth=Bearer $TOKEN",
+                "/user/repos?per_page=100&sort=updated&page=2 auth=Bearer $TOKEN",
+            ), seen.toList())
+            try {
+                GitHubClient(api.base, null).listRepos(); org.junit.Assert.fail()
+            } catch (e: ManagerException) {
+                assertTrue(e.text, e.text.contains("needs a GitHub token"))
+            }
+            assertEquals("no request without a token", 2, seen.size)
+        }
+    }
+
     /** API and "storage" are two local servers: the token must reach only the API one. */
     @Test
     fun tokenGoesOnlyToTheApiHostAndRedirectsDropIt() {

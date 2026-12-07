@@ -1,7 +1,7 @@
 //! Run protocol shared by every bot and the bot managers (`protocols/bot-contract.md`).
 //!
 //! - [`RunArgs`]: the standard CLI (`--device`, `--platform`, `--input-mode`,
-//!   `--artifacts`, `--max-levels`, `--report`, `--shell`/`--su`/`--rish`...).
+//!   `--artifacts`, `--max-levels`, `--target-level`, `--report`, `--shell`/`--su`/`--rish`...).
 //! - [`Event`] + [`EventSink`]: one JSON object per line on stdout. Human logs stay on
 //!   stderr (`eprintln!`); nothing else may write to stdout.
 //! - [`RunExit`]: the fixed exit codes.
@@ -329,7 +329,8 @@ impl FromStr for ShellKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum RunExit {
-    /// Run completed: `--max-levels` reached or the game has no more levels.
+    /// Run completed: `--max-levels` or `--target-level` reached, or the game has no more
+    /// levels.
     Ok = 0,
     /// Unexpected runtime failure (bug, I/O error, report not writable...).
     Error = 1,
@@ -433,6 +434,9 @@ pub struct RunArgs {
     pub artifacts: PathBuf,
     /// `None` = no limit (`--max-levels 0` or absent).
     pub max_levels: Option<u64>,
+    /// In-game level to reach and stop at (`--target-level`). `None` = no target
+    /// (`--target-level 0` or absent). See [`RunArgs::target_reached`].
+    pub target_level: Option<u32>,
     /// Where to write `report.json` (default `<artifacts>/report.json`).
     pub report: PathBuf,
     /// Run even when the installed versionCode is not in the manifest's list.
@@ -474,6 +478,7 @@ impl RunArgs {
         let mut injector_jar = None;
         let mut artifacts = None;
         let mut max_levels = None;
+        let mut target_level = None;
         let mut report = None;
         let mut allow_untested_version = false;
         let mut extra = Vec::new();
@@ -505,6 +510,7 @@ impl RunArgs {
                 "injector-jar",
                 "artifacts",
                 "max-levels",
+                "target-level",
                 "report",
             ];
             if name == "allow-untested-version" {
@@ -554,6 +560,14 @@ impl RunArgs {
                     })?;
                     max_levels = Some(n);
                 }
+                "target-level" => {
+                    let n = value.trim().parse::<u32>().map_err(|_| {
+                        ArgError(format!(
+                            "--target-level expects a whole number (in-game level), got {value:?}"
+                        ))
+                    })?;
+                    target_level = Some(n);
+                }
                 "report" => report = Some(PathBuf::from(value)),
                 other => return Err(ArgError(format!("unhandled option --{other}"))),
             }
@@ -582,6 +596,7 @@ impl RunArgs {
             injector_jar,
             artifacts,
             max_levels: max_levels.filter(|&n| n > 0),
+            target_level: target_level.filter(|&n| n > 0),
             report,
             allow_untested_version,
             extra,
@@ -601,6 +616,14 @@ impl RunArgs {
         self.max_levels.is_some_and(|m| levels_done >= m)
     }
 
+    /// True when `--target-level` is set and the game's current in-game level is at or past
+    /// it. Check before playing and after every completed level; when true, stop cleanly with
+    /// [`RunExit::Ok`]. `current_level` is the level the game would play next (its displayed
+    /// level number), so `--target-level 331` stops as soon as level 331 is on screen.
+    pub fn target_reached(&self, current_level: u32) -> bool {
+        self.target_level.is_some_and(|t| current_level >= t)
+    }
+
     pub fn usage(bot: &str) -> String {
         format!(
             "usage: {bot} [options]\n\
@@ -614,6 +637,7 @@ impl RunArgs {
              \x20 --injector-jar <path>    bot-inject.jar for inject mode\n\
              \x20 --artifacts <dir>        evidence directory (default artifacts)\n\
              \x20 --max-levels <n>         stop after n levels (0 or absent: no limit)\n\
+             \x20 --target-level <n>       stop once the in-game level reaches n (0 or absent: none)\n\
              \x20 --report <path>          report.json path (default <artifacts>/report.json)\n\
              \x20 --allow-untested-version run on a versionCode not listed in bot.json\n\
              \x20 --help, --version\n\
@@ -694,7 +718,8 @@ pub enum Event<'a> {
     /// A level/round was completed. `level` counts levels done in this run (1-based).
     LevelDone {
         level: u64,
-        /// In-game level id, if the bot knows it.
+        /// In-game number of the level just completed (for example `"330"`), if the bot
+        /// knows it. Bots that support `--target-level` fill it.
         label: Option<&'a str>,
         duration_ms: u64,
     },
@@ -1338,6 +1363,37 @@ mod tests {
         assert_eq!(defaults.input_mode, InputMode::Auto);
         assert_eq!(defaults.adb, "adb");
         assert_eq!(defaults.artifacts, PathBuf::from("artifacts"));
+        assert_eq!(defaults.target_level, None);
+        assert!(!defaults.target_reached(u32::MAX));
+    }
+
+    #[test]
+    fn parses_target_level() {
+        let a = run(&["--device", "x", "--target-level", "331"]);
+        assert_eq!(a.target_level, Some(331));
+        assert!(a.extra.is_empty(), "--target-level is a standard flag");
+        assert!(!a.target_reached(1));
+        assert!(!a.target_reached(330));
+        assert!(a.target_reached(331));
+        assert!(a.target_reached(400));
+        assert_eq!(
+            run(&["--device", "x", "--target-level=12"]).target_level,
+            Some(12)
+        );
+        // 0 means no target.
+        let zero = run(&["--device", "x", "--target-level", "0"]);
+        assert_eq!(zero.target_level, None);
+        assert!(!zero.target_reached(999));
+
+        let err = |args: &[&str]| match RunArgs::parse_from(args) {
+            Err(ArgError(m)) => m,
+            other => panic!("expected error, got {other:?}"),
+        };
+        assert!(err(&["--device", "x", "--target-level", "-3"]).contains("whole number"));
+        assert!(err(&["--device", "x", "--target-level", "lvl"]).contains("whole number"));
+        assert!(err(&["--device", "x", "--target-level", "4294967296"]).contains("whole number"));
+        assert!(err(&["--device", "x", "--target-level"]).contains("needs a value"));
+        assert!(RunArgs::usage("b").contains("--target-level <n>"));
     }
 
     #[test]

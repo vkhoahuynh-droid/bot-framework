@@ -48,6 +48,21 @@ data class Issue(val number: Long, val htmlUrl: String, val body: String?, val i
     }
 }
 
+/** A repository the token can read (`GET /user/repos`). */
+data class RepoInfo(val fullName: String, val archived: Boolean = false) {
+    companion object {
+        fun fromJson(m: Map<String, Any?>): RepoInfo? {
+            val name = m.str("full_name") ?: return null
+            return RepoInfo(name, m.bool("archived") ?: false)
+        }
+    }
+}
+
+/** Lists the repositories the saved token can read (bot discovery). */
+fun interface RepoLister {
+    fun listRepos(): List<RepoInfo>
+}
+
 /** Where releases come from. The GitHub client is the real one; tests use an in-memory source. */
 interface ReleaseSource {
     fun listReleases(repo: String): List<Release>

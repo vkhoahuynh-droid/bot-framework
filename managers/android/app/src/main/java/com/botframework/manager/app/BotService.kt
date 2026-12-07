@@ -9,13 +9,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.botframework.manager.R
 import com.botframework.manager.core.Channel
+import com.botframework.manager.core.Manager
+import com.botframework.manager.core.ManagerException
 import com.botframework.manager.core.Util
 import com.botframework.manager.core.text
 import java.util.concurrent.Executors
@@ -120,6 +125,7 @@ class BotService : Service() {
                     mgr.sync(bot)
                     if (cfg.fixLoop.enabled) mgr.reportTriage(false)
                 }
+                TASK_DISCOVER -> discoverAndSync(mgr)
                 TASK_RUN -> {
                     host.cancel.set(false)
                     status(if (bot != null) "Running $bot" else "Running all bots")
@@ -163,6 +169,43 @@ class BotService : Service() {
         } finally {
             releaseWakeLock()
         }
+    }
+
+    /** Discover & Sync: finds bots for the saved token, saves the merged config, then installs releases. */
+    private fun discoverAndSync(mgr: Manager) {
+        status("Discovering bots")
+        val result = try {
+            mgr.discoverBots()
+        } catch (e: ManagerException) {
+            val msg = "Discovery failed: ${e.text}"
+            host.log("[discover] $msg")
+            host.lastDiscovery = msg
+            toast(msg)
+            return
+        }
+        if (result.added.isNotEmpty()) {
+            val errors = host.saveConfig(result.config)
+            if (errors.isNotEmpty()) {
+                val msg = "Discovery found bots but the config was not saved: ${errors.joinToString("; ")}"
+                host.log("[discover] $msg")
+                host.lastDiscovery = msg
+                toast(msg)
+                return
+            }
+        }
+        val summary = result.summary()
+        host.lastDiscovery = summary
+        toast(summary)
+        // Sync with the saved config so new bots install right away.
+        val cfg = host.config()
+        if (cfg.bots.any { it.enabled && it.source == "release" }) {
+            status("Syncing releases")
+            host.manager(cfg).sync(null)
+        }
+    }
+
+    private fun toast(s: String) {
+        Handler(Looper.getMainLooper()).post { Toast.makeText(applicationContext, s, Toast.LENGTH_LONG).show() }
     }
 
     private fun status(s: String) {
@@ -250,6 +293,8 @@ class BotService : Service() {
         const val TASK_ROLLBACK = "rollback"
         const val TASK_UNQUARANTINE = "unquarantine"
         const val TASK_PROBE = "probe"
+        /** Discover bots for the saved token, merge them into config.json, then sync. */
+        const val TASK_DISCOVER = "discover"
 
         fun task(ctx: Context, task: String, bot: String? = null, channel: String? = null) {
             ContextCompat.startForegroundService(

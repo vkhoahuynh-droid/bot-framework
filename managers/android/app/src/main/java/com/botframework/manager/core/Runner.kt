@@ -58,6 +58,8 @@ data class RunResult(
     val started: Map<String, Any?>?,
     val finished: Map<String, Any?>?,
     val protocolWarnings: List<String>,
+    /** `label` of the last `level_done` that had one: the in-game number of the level just completed. */
+    val lastLevelLabel: String? = null,
 )
 
 object Runner {
@@ -69,6 +71,8 @@ object Runner {
     /** After the process exits (or is killed), how long to wait for its pipes to close. */
     private const val DRAIN_GRACE_MS = 3_000L
     private const val TICK_MS = 100L
+    /** Bot-provided text: kept short for the UI and the record. */
+    private const val MAX_LABEL = 64
 
     /** Contract exit name; unknown non-zero codes (panics: 101) count as `error`. */
     fun exitName(code: Int): String = when (code) {
@@ -146,6 +150,7 @@ object Runner {
         var exitCode: Int? = null
         var firstEvent: String? = null
         var levels = 0L
+        var lastLabel: String? = null
         var invalid = 0L
         var started: Map<String, Any?>? = null
         var finished: Map<String, Any?>? = null
@@ -164,7 +169,10 @@ object Runner {
                         when (name) {
                             "started" -> started = ev
                             "finished" -> finished = ev
-                            "level_done" -> levels = maxOf(levels, ev.long("level") ?: 0)
+                            "level_done" -> {
+                                levels = maxOf(levels, ev.long("level") ?: 0)
+                                ev.str("label")?.takeIf { it.isNotBlank() }?.let { lastLabel = it.take(MAX_LABEL) }
+                            }
                         }
                     } else if (line.isNotBlank()) {
                         invalid++
@@ -210,7 +218,7 @@ object Runner {
         if (finalStop == Stop.EXITED) {
             checkProtocol(firstEvent, finished, exitCode, counts["finished"] ?: 0, invalid, warnings)
         }
-        return RunResult(finalStop, exitCode, outcome, startedMs, Util.nowMs(), counts, invalid, levels, started, finished, warnings)
+        return RunResult(finalStop, exitCode, outcome, startedMs, Util.nowMs(), counts, invalid, levels, started, finished, warnings, lastLabel)
     }
 
     /** A contract event: a JSON object with a string `event`. */

@@ -30,7 +30,7 @@ Copy `manager.example.json` to `manager.json` (gitignored) and edit it. Pass it 
 | `github_token_env` | `BOT_MANAGER_GITHUB_TOKEN` | Name of the environment variable that holds the token. The token itself never goes in the file. |
 | `poll_interval_secs` | `900` | How often the daemon checks for new releases (minimum 60). |
 | `max_parallel_devices` | `4` | Devices running bots at the same time. |
-| `bots[]` | | `name`, `repo` (`owner/repo`), `channel` (`stable` or `beta`), `enabled`, `extra_args`, `persistent_data_dir`, `max_levels`, `input_mode`, `max_run_secs` (default 14400), `stall_timeout_secs` (default 600), `schedule`. |
+| `bots[]` | | `name`, `repo` (`owner/repo`), `channel` (`stable` or `beta`), `enabled`, `extra_args`, `persistent_data_dir`, `max_levels`, `target_level` (in-game level to stop at; passed as `--target-level` when above 0), `input_mode`, `max_run_secs` (default 14400), `stall_timeout_secs` (default 600), `schedule`. |
 | `devices[]` | empty | `serial`, `auto_connect` (runs `adb connect` for `host:port`), `su`, `channel_override`, `allow_untested_version` (default `false`), `enabled`, `bots` (a subset). |
 | `fix_loop` | off | Reporting to the fix loop (all keys optional, below). |
 | `health_check` | on | Post-update health gate with automatic rollback (all keys optional, below). |

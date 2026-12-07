@@ -1,6 +1,7 @@
 package com.botframework.manager.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -173,5 +174,24 @@ class ConfigTest {
         bad("""{"health_check":{"min_success_runs":0}}""", "min_success_runs")
         bad("""{"health_check":{"rollback_on_outcomes":["ok"]}}""", "rollback_on_outcomes")
         bad("""{"backend":"magic"}""", "backend")
+    }
+
+    @Test
+    fun targetLevelParsesRoundTripsAndIsValidated() {
+        val cfg = ManagerConfig.parse("""{"bots":[{"name":"fillwords","repo":"o/fillwords","target_level":331}]}""")
+        assertEquals(331L, cfg.bots[0].targetLevel)
+        assertTrue(cfg.toJsonText().contains("\"target_level\": 331"))
+        assertEquals(cfg, ManagerConfig.parse(cfg.toJsonText()))
+        assertNull(ManagerConfig.parse("""{"bots":[{"name":"a","repo":"o/a"}]}""").bots[0].targetLevel)
+        assertFalse("unset target is not written", ManagerConfig(bots = listOf(BotConfig("a", "o/a"))).toJsonText().contains("target_level"))
+        fun bad(json: String, expected: String) = try {
+            ManagerConfig.parse(json); fail(json)
+        } catch (e: ManagerException) {
+            assertTrue("${e.text} lacks $expected", e.text.contains(expected))
+        }
+        bad("""{"bots":[{"name":"a","repo":"o/a","target_level":-1}]}""", "target_level must be between 0 and 4294967295")
+        bad("""{"bots":[{"name":"a","repo":"o/a","target_level":4294967296}]}""", "target_level must be between")
+        bad("""{"bots":[{"name":"a","repo":"o/a","target_level":"331"}]}""", "target_level must be an integer")
+        bad("""{"bots":[{"name":"a","repo":"o/a","extra_args":["--target-level=5"]}]}""", "may not set --target-level")
     }
 }

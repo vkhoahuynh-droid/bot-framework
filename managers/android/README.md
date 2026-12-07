@@ -1,6 +1,6 @@
 # Android bot manager
 
-`Bot Manager` (`com.botframework.manager`) runs framework bots on the phone itself. It is the on-device counterpart of `managers/windows` and keeps the same contracts:
+`Orbit Browser` (application id `com.orbit.browser`; Kotlin namespace `com.botframework.manager`) is the Android bot manager: it runs framework bots on the phone itself. It is the on-device counterpart of `managers/windows` and keeps the same contracts:
 - Installs bots from GitHub Releases. Files are verified (SHA-256 and size) before a version goes live, the switch is atomic, and the previous version is kept for rollback.
 - Runs bots as root through `su`, or at shell uid through Shizuku, under a wall-time and stall watchdog, from a foreground service with a scheduler.
 - Collects `report.json`, `unknown/` and `last_*.png` failure screens.
@@ -16,7 +16,7 @@ $env:JAVA_HOME = "<JDK 17 or 21>"      # e.g. %LOCALAPPDATA%\BotFrameworkTools\j
 $env:ANDROID_HOME = "C:\Android\Sdk"   # needs platforms;android-35 and build-tools
 .\gradlew.bat testDebugUnitTest        # JVM unit tests for the pure-Kotlin core
 .\gradlew.bat assembleDebug            # app\build\outputs\apk\debug\app-debug.apk
-adb install -r app\build\outputs\apk\debug\app-debug.apk
+adb install -r app\build\outputs\apk\debug\app-debug.apk   # installs as com.orbit.browser
 ```
 
 Toolchain: Gradle 8.10.2 (wrapper), Android Gradle Plugin 8.7.3, Kotlin 2.0.21, compileSdk and targetSdk 35, minSdk 26 (Android 8.0), Java 17 bytecode. The only dependencies are `androidx.core` and Shizuku (`dev.rikka.shizuku:api` and `provider` 13.1.5). The JSON codec and the zip writer are built in.
@@ -59,18 +59,22 @@ Per run, the remote run dir `/data/local/tmp/bot-manager/runs/<bot>/<run_id>/` i
 
 ## Configure
 
+No JSON editing is needed for normal use:
+1. Paste a GitHub token in **Settings** and tap **Save token**. Bot discovery starts by itself.
+2. Discovery lists the repositories the token can read (`GET /user/repos`, newest 300) and keeps those whose releases carry a valid schema-1 `bot.json` with an `android-local` build. `stable` is chosen when a non-pre-release has one, otherwise `beta`. Other repos (for example `bot-framework` itself) are skipped. New bots are appended with `max_run_secs` 1800 and `stall_timeout_secs` 180; Fillwords also gets `persistent_data_dir: --level-pack-dir` (unknown bots get none, because an unknown flag would make them exit `bad_args`). Bots already in the config (same name or repo) keep every setting. Then the manager syncs, so the new bots are installed. The result shows as a toast, in the live log and on the Dashboard (`Discovered 1 bot: fillwords (beta)`).
+
 The Settings tab holds:
-- the GitHub token (masked; stored encrypted);
-- the bot list (`owner/repo [stable|beta] [bundled]`, one per line);
-- the fix-loop switch and its diagnostics repo;
-- the su path, the backend, allow-untested-version, max levels and the schedule interval;
-- an **Advanced** editor for the whole `config.json`.
+- the GitHub token (masked; stored encrypted) and **Discover & Sync**;
+- one form per bot: **Enabled**, **Channel** (`stable`/`beta`), **Max levels**, **Target level (stop at)**, **Save** and **Remove**;
+- **Add a bot by repository**, for a repo discovery does not see;
+- the runner: su path, backend, allow-untested-version, default max levels, schedule interval, fix-loop switch and diagnostics repo;
+- **Advanced: Raw JSON**, hidden until **Show raw JSON** is tapped, for the whole `config.json`.
 
 Saving validates first. Unknown keys are refused, so typos fail loudly.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `bots[]` | empty | `name` (`[a-z0-9-]+`), `repo` (`owner/repo`), `channel` (`stable` or `beta`), `enabled`, `source` (`release` or `bundled`), `max_levels`, `input_mode`, `max_run_secs`, `stall_timeout_secs`, `persistent_data_dir`, `extra_args`. |
+| `bots[]` | empty | `name` (`[a-z0-9-]+`), `repo` (`owner/repo`), `channel` (`stable` or `beta`), `enabled`, `source` (`release` or `bundled`), `max_levels`, `target_level` (in-game level to stop at; passed as `--target-level` when above 0), `input_mode`, `max_run_secs`, `stall_timeout_secs`, `persistent_data_dir`, `extra_args`. |
 | `api_base` | `https://api.github.com` | GitHub API base. |
 | `backend` | `auto` | `auto` (root, then Shizuku), `root` or `shizuku`. |
 | `su_path` | none | su binary tried first, e.g. `/system/xbin/mu_bak` on MuMu. |
@@ -93,7 +97,8 @@ Example for Fillwords on a rooted MuMu instance:
       "repo": "vkhoahuynh-droid/fillwords",
       "channel": "beta",
       "persistent_data_dir": "--level-pack-dir",
-      "max_levels": 5
+      "max_levels": 5,
+      "target_level": 331
     }
   ],
   "backend": "auto",
@@ -105,8 +110,8 @@ Example for Fillwords on a rooted MuMu instance:
 
 ## Using the app
 
-- **Dashboard.** Shows the root and Shizuku badges with the **Check root & Shizuku** probe button. When Shizuku is running but not yet allowed, it also shows **Grant Shizuku permission**. Below that is the runner card: status, **Sync all**, **Run all now**, **Stop** and **Scheduler on/off**, plus the pending-triage count with **Report now** (needs the fix loop on) and **Dry run**. Each bot gets a card with its channel, current and previous version, health, quarantined versions, and the buttons **Sync**, **Run**, **Stop**, **Rollback** and **Unquarantine**.
-- **Logs & Runs.** Recent runs (outcome, version, levels, triage reason, issue link) and the live log. Log lines are scrubbed of the token before they are kept.
+- **Dashboard.** Shows the root and Shizuku badges with the **Check root & Shizuku** probe button. When Shizuku is running but not yet allowed, it also shows **Grant Shizuku permission**. Below that is the runner card: status, **Sync all**, **Run all now**, **Stop** and **Scheduler on/off**, plus the pending-triage count with **Report now** (needs the fix loop on) and **Dry run**. With no bots configured, a **Get started** card shows the two steps (token in Settings, then **Discover & Sync**); otherwise the runner card has **Discover bots**. Each bot gets a card with its channel, a `Target: Lv N` pill when a target level is set, the last completed in-game level, current and previous version, health, quarantined versions, and the buttons **Sync**, **Run**, **Stop**, **Rollback** and **Unquarantine**.
+- **Logs & Runs.** Recent runs (outcome, version, levels, last completed in-game level from `level_done.label`, triage reason, issue link) and the live log. Log lines are scrubbed of the token before they are kept.
 - **Settings.** See above.
 
 All work runs in `BotService`, a foreground service (type `specialUse`) on one worker thread. It shows a notification with a **Stop** action and holds a partial WakeLock while it works. With the scheduler on, it ticks every 30 s: it polls for releases every `poll_interval_secs` and runs a pass over the enabled bots every `schedule_interval_minutes`. A boot receiver restarts the scheduler if it was on.
@@ -115,7 +120,7 @@ Permissions: `INTERNET`, `FOREGROUND_SERVICE` and `FOREGROUND_SERVICE_SPECIAL_US
 
 ## Data layout
 
-App-private (`/data/data/com.botframework.manager/files/data/`). The formats are the same as the Windows manager's, so `state.json`, `history.jsonl` and `reported.json` load on either side:
+App-private (`/data/data/com.orbit.browser/files/data/`). The formats are the same as the Windows manager's, so `state.json`, `history.jsonl` and `reported.json` load on either side:
 
 ```text
 store/<bot>/state.json                     current/previous per channel, health, quarantine
@@ -143,5 +148,6 @@ Issue metadata has the same schema 1 fields as Windows, plus `"manager": "androi
 - The Shizuku `UserService` path.
 - Exec of a bundled bot from `nativeLibraryDir`.
 - The GitHub write path, which has only been tested against stubs.
+- Bot discovery against the real GitHub API (tested against stubs only), and the new Settings forms on a device.
 
-The debug APK has been installed and launched on MuMu (Android 12, API 32). There, the Dashboard probe, the in-emulator SuperUser prompt and the three tabs worked.
+The debug APK has been installed and launched on MuMu (Android 12, API 32) under the old application id `com.botframework.manager`. There, the Dashboard probe, the in-emulator SuperUser prompt and the three tabs worked. The renamed `com.orbit.browser` build installs as a separate app.

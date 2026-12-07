@@ -40,6 +40,8 @@ class Host(private val ctx: Context) {
         private set
     @Volatile var rootProbed: Boolean = false
         private set
+    /** Summary of the last bot discovery (shown on the Dashboard), e.g. `Discovered 1 bot: fillwords (beta)`. */
+    @Volatile var lastDiscovery: String? = null
 
     private val logLines = ArrayDeque<String>()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
@@ -119,6 +121,7 @@ class Host(private val ctx: Context) {
             device = AndroidDevice(ctx),
             bundled = AndroidBundled(ctx),
             log = ::log,
+            repos = gh.takeIf { it.hasToken() },
         )
     }
 

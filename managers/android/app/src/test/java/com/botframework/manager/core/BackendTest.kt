@@ -118,7 +118,19 @@ class BackendTest {
         ), a)
         val b = BotArgs.build(ShellChoice.Su("/system/xbin/mu_bak"), null, "/r", null, false, emptyList(), null, emptyList())
         assertFalse(b.contains("--allow-untested-version") || b.contains("--max-levels") || b.contains("--input-mode"))
+        assertFalse(b.contains("--target-level"))
         assertEquals("/system/xbin/mu_bak", b[b.indexOf("--su") + 1])
+    }
+
+    @Test
+    fun targetLevelIsPassedOnlyWhenSet() {
+        fun args(target: Long?) = BotArgs.build(ShellChoice.Direct, null, "/r", 5, false, emptyList(), null, emptyList(), targetLevel = target)
+        val a = args(331)
+        assertEquals("331", a[a.indexOf("--target-level") + 1])
+        assertEquals("--target-level comes right after --max-levels", a.indexOf("--max-levels") + 2, a.indexOf("--target-level"))
+        assertFalse(args(0).contains("--target-level"))
+        assertFalse(args(null).contains("--target-level"))
+        assertTrue("--target-level" in Manifest.MANAGER_FLAGS)
     }
 }
 

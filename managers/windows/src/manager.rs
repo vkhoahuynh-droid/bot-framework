@@ -239,6 +239,10 @@ impl Manager {
             if let Some(n) = bot.max_levels {
                 args.extend(["--max-levels".into(), n.to_string()]);
             }
+            // Only when set: bots built before the flag existed reject it as unknown.
+            if let Some(n) = bot.target_level.filter(|&n| n > 0) {
+                args.extend(["--target-level".into(), n.to_string()]);
+            }
             if allow_untested {
                 args.push("--allow-untested-version".into());
             }
@@ -465,7 +469,7 @@ pub mod tests {
         publish(&src, "fw", "1.1.0-beta.1", true, "2026-12-02T00:00:00Z");
         let m = manager(
             &t,
-            r#"{"bots":[{"name":"fw","repo":"o/fw","max_levels":5,"input_mode":"inject",
+            r#"{"bots":[{"name":"fw","repo":"o/fw","max_levels":5,"target_level":331,"input_mode":"inject",
                  "persistent_data_dir":"--level-pack-dir","extra_args":["--seed","7"]}],
                 "devices":[{"serial":"127.0.0.1:16480","su":"/system/xbin/mu_bak","channel_override":"beta"},
                            {"serial":"R58M"}]}"#,
@@ -491,6 +495,7 @@ pub mod tests {
         assert_eq!(value("--su").as_deref(), Some("/system/xbin/mu_bak"));
         assert_eq!(value("--input-mode").as_deref(), Some("inject"));
         assert_eq!(value("--max-levels").as_deref(), Some("5"));
+        assert_eq!(value("--target-level").as_deref(), Some("331"));
         assert_eq!(
             PathBuf::from(value("--artifacts").expect("artifacts")),
             run.spec.run_dir
@@ -524,7 +529,7 @@ pub mod tests {
         publish(&src, "fw", "1.0.0", false, "2026-12-01T00:00:00Z");
         let m = manager(
             &t,
-            r#"{"bots":[{"name":"fw","repo":"o/fw"},{"name":"other","repo":"o/other"}],
+            r#"{"bots":[{"name":"fw","repo":"o/fw","target_level":0},{"name":"other","repo":"o/other"}],
                 "devices":[{"serial":"R58M","allow_untested_version":true}]}"#,
             fake_adb(),
             src,
@@ -542,6 +547,8 @@ pub mod tests {
             .args
             .contains(&"--allow-untested-version".to_string()));
         assert!(!run.spec.args.contains(&"--su".to_string()));
+        // target_level 0 means no target: the flag is not passed at all.
+        assert!(!run.spec.args.contains(&"--target-level".to_string()));
         assert!(matches!(&after[1], Prepared::Skip { bot, .. } if bot == "other"));
     }
 

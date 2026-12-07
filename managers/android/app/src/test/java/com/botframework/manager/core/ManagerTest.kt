@@ -35,7 +35,7 @@ class ManagerTest {
         val logs = mutableListOf<String>()
         val shellsDeclared = shells
         val cfg = ManagerConfig(
-            bots = listOf(botConfig(persistent = "--level-pack-dir")),
+            bots = listOf(botConfig(persistent = "--level-pack-dir").copy(targetLevel = 331)),
             fixLoop = FixLoopConfig(enabled = true, diagnosticsRepo = "o/diag"),
             maxLevels = 3,
         )
@@ -98,6 +98,7 @@ class ManagerTest {
         val args = seen!!.args
         assertEquals(listOf("--shell", "shizuku", "--rish", RemoteLayout.RISH_SHIM), args.subList(args.indexOf("--shell"), args.indexOf("--shell") + 4))
         assertEquals("3", args[args.indexOf("--max-levels") + 1])
+        assertEquals("331", args[args.indexOf("--target-level") + 1])
         assertEquals(RemoteLayout.persistentDir("fillwords"), args[args.indexOf("--level-pack-dir") + 1])
         assertTrue(args[args.indexOf("--injector-jar") + 1].startsWith(RemoteLayout.BASE + "/fillwords/1.0.0/"))
         assertTrue(e2.device.local(RemoteLayout.RISH_SHIM).readText().contains("exec /system/bin/sh"))

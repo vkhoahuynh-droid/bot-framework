@@ -50,6 +50,8 @@ data class RunRecord(
     val autoRolledBack: Boolean = false,
     val rolledBackFrom: String? = null,
     val rolledBackTo: String? = null,
+    /** In-game number of the last completed level (`level_done.label`), when the bot reports it. */
+    val lastLevelLabel: String? = null,
 ) : JsonWritable {
     /** Marks the run for the fix loop after the fact (for example after an auto-rollback). */
     fun withTriageReason(reason: String): RunRecord =
@@ -65,7 +67,10 @@ data class RunRecord(
         "collected_files" to collectedFiles, "run_dir" to runDir, "collected_dir" to collectedDir,
         "needs_triage" to needsTriage, "triage_reasons" to triageReasons, "auto_rolled_back" to autoRolledBack,
         "rolled_back_from" to rolledBackFrom, "rolled_back_to" to rolledBackTo,
-    )
+    ).apply {
+        // Optional and Android-only so far; the Windows manager ignores unknown record fields.
+        lastLevelLabel?.let { put("last_level_label", it) }
+    }
 
     companion object {
         fun fromJson(m: Map<String, Any?>): RunRecord? {
@@ -101,6 +106,7 @@ data class RunRecord(
                 autoRolledBack = m.bool("auto_rolled_back") ?: false,
                 rolledBackFrom = m.str("rolled_back_from"),
                 rolledBackTo = m.str("rolled_back_to"),
+                lastLevelLabel = m.str("last_level_label"),
             )
         }
     }
@@ -171,6 +177,7 @@ class Collector(dataDir: File) {
             errorsTotal = report?.long("errors_total") ?: 0, fatalError = fatal, unknowns = unknowns,
             newUnknownReasons = newReasons, collectedFiles = emptyList(), runDir = ctx.runDir.path,
             collectedDir = null, needsTriage = triage.isNotEmpty(), triageReasons = triage,
+            lastLevelLabel = result.lastLevelLabel,
         )
         return Analyzed(record, files)
     }

@@ -30,6 +30,8 @@ data class BotConfig(
     /** `release`: GitHub Releases. `bundled`: `libbot_<name>.so` + `assets/bundled/<name>/` in the APK. */
     val source: String = "release",
     val maxLevels: Long? = null,
+    /** In-game level to reach and stop at (`--target-level`); null or 0 = no target. */
+    val targetLevel: Long? = null,
     val inputMode: String? = null,
     val maxRunSecs: Long? = null,
     val stallTimeoutSecs: Long? = null,
@@ -40,6 +42,7 @@ data class BotConfig(
         "name" to name, "repo" to repo, "channel" to channel.id, "enabled" to enabled, "source" to source,
     ).apply {
         maxLevels?.let { put("max_levels", it) }
+        targetLevel?.let { put("target_level", it) }
         inputMode?.let { put("input_mode", it) }
         maxRunSecs?.let { put("max_run_secs", it) }
         stallTimeoutSecs?.let { put("stall_timeout_secs", it) }
@@ -142,6 +145,7 @@ data class ManagerConfig(
             }
             if ((b.maxRunSecs ?: 1) <= 0 || (b.stallTimeoutSecs ?: 1) <= 0) errors += "$p: max_run_secs and stall_timeout_secs must be positive"
             if ((b.maxLevels ?: 0) < 0) errors += "$p: max_levels must not be negative"
+            if ((b.targetLevel ?: 0) !in 0..MAX_TARGET_LEVEL) errors += "$p: target_level must be between 0 and $MAX_TARGET_LEVEL"
         }
         if (!(apiBase.startsWith("https://") || apiBase.startsWith("http://"))) errors += "api_base must be an http(s) URL"
         suPath?.let { if (!isSafeSu(it)) errors += "su_path must be a plain path such as /system/xbin/mu_bak" }
@@ -172,6 +176,8 @@ data class ManagerConfig(
 
     companion object {
         const val DEFAULT_API_BASE = "https://api.github.com"
+        /** `--target-level` is a u32 in the bot contract. */
+        const val MAX_TARGET_LEVEL = 4_294_967_295L
         /** Outcomes a run record can have (contract exit names plus the manager's own). */
         val RUN_OUTCOMES = listOf(
             "ok", "error", "bad_args", "device", "stuck", "unsupported_game", "root_required",
@@ -234,7 +240,7 @@ data class ManagerConfig(
                     errors += "bots[$i] must be an object"; return@forEachIndexed
                 }
                 unknownKeys("bots[$i]", bm, setOf(
-                    "name", "repo", "channel", "enabled", "source", "max_levels", "input_mode", "max_run_secs",
+                    "name", "repo", "channel", "enabled", "source", "max_levels", "target_level", "input_mode", "max_run_secs",
                     "stall_timeout_secs", "persistent_data_dir", "extra_args",
                 ), errors)
                 val br = Reader("bots[$i].", bm, errors)
@@ -246,6 +252,7 @@ data class ManagerConfig(
                     enabled = br.bool("enabled") ?: true,
                     source = br.str("source") ?: "release",
                     maxLevels = br.long("max_levels"),
+                    targetLevel = br.long("target_level"),
                     inputMode = br.str("input_mode"),
                     maxRunSecs = br.long("max_run_secs"),
                     stallTimeoutSecs = br.long("stall_timeout_secs"),

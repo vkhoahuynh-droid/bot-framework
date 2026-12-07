@@ -12,6 +12,7 @@
       "persistent_data_dir": "--level-pack-dir",
       "extra_args": [],
       "max_levels": 25,
+      "target_level": 0,
       "input_mode": "auto",
       "max_run_secs": 7200,
       "stall_timeout_secs": 600,

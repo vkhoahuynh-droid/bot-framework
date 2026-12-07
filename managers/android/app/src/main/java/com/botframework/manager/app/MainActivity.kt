@@ -59,12 +59,18 @@ class MainActivity : Activity() {
 
     private enum class Tab(val title: String) { DASHBOARD("Dashboard"), LOGS("Logs & Runs"), SETTINGS("Settings") }
 
+    /** Raw config.json editor in Settings, hidden until asked for. */
+    private var showRawJson = false
+    /** Bot names the Settings forms were built for; Settings re-renders only when they change. */
+    private var settingsBots: List<String> = emptyList()
+
     private val onChange: () -> Unit = {
         if (!refreshQueued) {
             refreshQueued = true
             ui.postDelayed({
                 refreshQueued = false
-                if (tab != Tab.SETTINGS) render()
+                // Settings holds unsaved form input: rebuild it only when discovery changed the bot list.
+                if (tab != Tab.SETTINGS || host.config().bots.map { it.name } != settingsBots) render()
             }, 500)
         }
     }
@@ -158,6 +164,20 @@ class MainActivity : Activity() {
 
     private fun dashboard() {
         val cfg = host.config()
+        val mgr = runCatching { host.manager(cfg) }.getOrNull()
+        if (cfg.bots.isEmpty()) {
+            card {
+                heading("Get started")
+                label("1. Paste your GitHub token in Settings")
+                label("2. Tap Discover & Sync")
+                label("Bots published as GitHub releases (with a bot.json) in repositories your token can read are added and installed automatically. No JSON editing needed.", small = true)
+                host.lastDiscovery?.let { label(it, small = true) }
+                row(
+                    button("Open Settings") { tab = Tab.SETTINGS; render() },
+                    button("Discover & Sync", Kind.PRIMARY) { discover() }.also { it.isEnabled = host.secrets.hasToken() },
+                )
+            }
+        }
         card {
             heading("Backends")
             val rootText = when {
@@ -201,7 +221,6 @@ class MainActivity : Activity() {
                 if (host.scheduleEnabled) button("Scheduler off") { BotService.action(this@MainActivity, BotService.ACTION_SCHEDULE_OFF); render() }
                 else button("Scheduler on", Kind.PRIMARY) { BotService.action(this@MainActivity, BotService.ACTION_SCHEDULE_ON); render() },
             )
-            val mgr = runCatching { host.manager(cfg) }.getOrNull()
             val pendingTriage = mgr?.let { runCatching { it.triage.pendingCount() }.getOrDefault(0) } ?: 0
             label("Fix loop: ${if (cfg.fixLoop.enabled) "on" else "off"}; $pendingTriage run(s) waiting for triage" +
                 if (!host.secrets.hasToken()) " (no GitHub token saved)" else "")
@@ -209,17 +228,32 @@ class MainActivity : Activity() {
                 button("Report now", Kind.PRIMARY) { BotService.task(this@MainActivity, BotService.TASK_REPORT) }.also { it.isEnabled = cfg.fixLoop.enabled },
                 button("Dry run") { BotService.task(this@MainActivity, BotService.TASK_DRY_RUN) },
             )
-        }
-        if (cfg.bots.isEmpty()) {
-            card { label("No bots configured. Add one in Settings (for example vkhoahuynh-droid/fillwords).") }
+            if (cfg.bots.isNotEmpty()) {
+                row(button("Discover bots") { discover() })
+                host.lastDiscovery?.let { label(it, small = true) }
+            }
         }
         val store = Store(host.dataDir, MANAGER_VERSION)
-        for (b in cfg.bots) botCard(b, store)
+        // Last in-game level each bot reported (level_done.label), newest run first.
+        val lastLabels = mutableMapOf<String, String>()
+        mgr?.collector?.history(50)?.asReversed()?.forEach { r -> r.lastLevelLabel?.let { lastLabels.putIfAbsent(r.bot, it) } }
+        for (b in cfg.bots) botCard(b, store, lastLabels[b.name])
     }
 
-    private fun botCard(b: BotConfig, store: Store) = card {
+    private fun discover() {
+        if (!host.secrets.hasToken()) {
+            toast("Save a GitHub token in Settings first")
+            tab = Tab.SETTINGS; render(); return
+        }
+        toast("Discovering bots…")
+        BotService.task(this@MainActivity, BotService.TASK_DISCOVER)
+    }
+
+    private fun botCard(b: BotConfig, store: Store, lastLabel: String?) = card {
         heading("${b.name}${if (!b.enabled) " (disabled)" else ""}")
         label("${b.repo} · ${b.source} · channel ${b.channel.id}")
+        b.targetLevel?.takeIf { it > 0 }?.let { badgeLine("Target: Lv $it", "stops when the game reaches level $it", INFO) }
+        lastLabel?.let { badgeLine("Last level", "Lv $it completed", NEUTRAL) }
         if (b.source == "bundled") {
             label("Bundled in the APK (libbot_${b.name}.so)")
         } else {
@@ -264,7 +298,8 @@ class MainActivity : Activity() {
                     r.outcome == "ok" -> GOOD
                     else -> NEUTRAL
                 }
-                badgeLine(r.outcome, "${r.bot} ${r.version} · ${r.levelsDone} level(s) · ${r.durationMs / 1000}s · ${r.runId}", color)
+                val lastLevel = r.lastLevelLabel?.let { " · last Lv $it" } ?: ""
+                badgeLine(r.outcome, "${r.bot} ${r.version} · ${r.levelsDone} level(s)$lastLevel · ${r.durationMs / 1000}s · ${r.runId}", color)
                 if (r.needsTriage) label("  needs triage: ${r.triageReasons.joinToString("; ")}", small = true)
                 links[r.runId]?.let { link ->
                     if (link.startsWith("https://")) row(button("Open issue") { openUrl(link) }) else label("  reported: $link", small = true)
@@ -307,20 +342,48 @@ class MainActivity : Activity() {
                     val t = tokenField.text.toString()
                     tokenField.setText("")
                     if (t.isBlank()) toast("Enter a token first") else {
-                        host.secrets.setToken(t); toast("Token saved"); render()
+                        host.secrets.setToken(t)
+                        // Zero-JSON setup: find the token's bots and install them right away.
+                        toast("Token saved. Discovering bots…")
+                        BotService.task(this@MainActivity, BotService.TASK_DISCOVER)
+                        render()
                     }
                 },
                 button("Clear token", Kind.DANGER) { host.secrets.clear(); toast("Token cleared"); render() },
             )
         }
 
+        settingsBots = cfg.bots.map { it.name }
         card {
             heading("Bots")
-            label("One per line: owner/repo [stable|beta] [bundled]. The bot name is the repo name. Other per-bot keys (persistent_data_dir, input_mode, extra_args...) are kept and can be edited in Advanced.", small = true)
-            val botsField = field(cfg.bots.joinToString("\n") { b ->
-                listOfNotNull(b.repo, b.channel.id, if (b.source == "bundled") "bundled" else null).joinToString(" ")
-            }, "vkhoahuynh-droid/fillwords beta", multiline = true)
+            label(
+                if (cfg.bots.isEmpty()) "No bots yet. Save your token above (discovery starts by itself), or tap Discover & Sync."
+                else "Discover & Sync adds bots from repositories your token can read; bots already listed keep their settings.",
+                small = true,
+            )
+            host.lastDiscovery?.let { label(it, small = true) }
+            row(button("Discover & Sync", Kind.PRIMARY) { discover() })
+        }
+        for (b in cfg.bots) botEditor(b)
+        card {
+            heading("Add a bot by repository")
+            label("Only needed for a repository discovery does not see. The bot name is the repository name.", small = true)
+            val repoField = field("", "owner/repo")
+            row(button("Add bot") {
+                val repo = repoField.text.toString().trim()
+                if (!ManagerConfig.isRepo(repo)) {
+                    alert("Not added", "\"$repo\" is not owner/repo"); return@button
+                }
+                val now = host.config()
+                val name = repo.substringAfter('/').lowercase()
+                if (now.bot(name) != null) {
+                    alert("Not added", "A bot named $name is already configured"); return@button
+                }
+                saveConfig(now.copy(bots = now.bots + BotConfig(name = name, repo = repo)), "Added $name")
+            })
+        }
 
+        card {
             heading("Runner")
             label("Backend", small = true)
             val backend = RadioGroup(this@MainActivity).apply { orientation = RadioGroup.HORIZONTAL }
@@ -344,10 +407,9 @@ class MainActivity : Activity() {
             val diag = field(cfg.fixLoop.diagnosticsRepo ?: "", "owner/bot-diagnostics")
 
             row(button("Save settings", Kind.PRIMARY) {
-                val parsed = parseBots(botsField.text.toString(), cfg) ?: return@button
                 val chosen = ids.entries.firstOrNull { it.value == backend.checkedRadioButtonId }?.key ?: cfg.backend
-                val next = cfg.copy(
-                    bots = parsed,
+                // Re-read so bots saved or discovered since this tab opened are kept.
+                val next = host.config().copy(
                     backend = chosen,
                     suPath = suField.text.toString().trim().ifEmpty { null },
                     allowUntestedVersion = untested.isChecked,
@@ -355,52 +417,105 @@ class MainActivity : Activity() {
                     scheduleIntervalMinutes = interval.text.toString().trim().toLongOrNull() ?: cfg.scheduleIntervalMinutes,
                     fixLoop = cfg.fixLoop.copy(enabled = fixLoop.isChecked, diagnosticsRepo = diag.text.toString().trim().ifEmpty { null }),
                 )
-                val errors = host.saveConfig(next)
-                if (errors.isEmpty()) {
-                    toast("Saved"); render()
-                } else alert("Not saved", errors.joinToString("\n"))
+                saveConfig(next, "Saved")
             })
         }
 
         card {
-            heading("Advanced (config.json)")
-            label("Full configuration, including persistent_data_dir (Fillwords: --level-pack-dir), health_check and fix_loop keys. Unknown keys are refused.", small = true)
-            val json = field(host.configText(), "", multiline = true, mono = true)
-            row(button("Save JSON", Kind.PRIMARY) {
-                val errors = host.saveConfig(json.text.toString())
-                if (errors.isEmpty()) {
-                    toast("Saved"); render()
-                } else alert("Not saved", errors.joinToString("\n"))
-            })
+            heading("Advanced: Raw JSON")
+            label("The whole config.json, for keys without a form (persistent_data_dir, input_mode, extra_args, health_check...). Unknown keys are refused.", small = true)
+            row(button(if (showRawJson) "Hide raw JSON" else "Show raw JSON") { showRawJson = !showRawJson; render() })
+            if (showRawJson) {
+                val json = field(host.configText(), "", multiline = true, mono = true)
+                row(button("Save JSON", Kind.PRIMARY) {
+                    val errors = host.saveConfig(json.text.toString())
+                    if (errors.isEmpty()) {
+                        toast("Saved"); render()
+                    } else alert("Not saved", errors.joinToString("\n"))
+                })
+            }
         }
     }
 
-    /** `owner/repo [stable|beta] [bundled]` per line; keeps other keys of bots that already exist. */
-    private fun parseBots(text: String, cfg: ManagerConfig): List<BotConfig>? {
-        val out = mutableListOf<BotConfig>()
-        for ((i, raw) in text.lines().withIndex()) {
-            val parts = raw.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-            if (parts.isEmpty()) continue
-            val repo = parts[0]
-            if (!ManagerConfig.isRepo(repo)) {
-                alert("Not saved", "Line ${i + 1}: \"$repo\" is not owner/repo"); return null
-            }
-            var channel = Channel.STABLE
-            var source = "release"
-            for (p in parts.drop(1)) when (p) {
-                "stable" -> channel = Channel.STABLE
-                "beta" -> channel = Channel.BETA
-                "bundled" -> source = "bundled"
-                else -> {
-                    alert("Not saved", "Line ${i + 1}: unknown word \"$p\""); return null
-                }
-            }
-            val name = repo.substringAfter('/').lowercase()
-            val existing = cfg.bot(name)
-            out += (existing ?: BotConfig(name = name, repo = repo)).copy(repo = repo, channel = channel, source = source)
+    /** Simple per-bot form: enabled, channel, max levels, target level. Other keys are kept as they are. */
+    private fun botEditor(b: BotConfig) = card {
+        heading(b.name)
+        label("${b.repo} · ${if (b.source == "bundled") "bundled in the APK" else "GitHub releases"}", small = true)
+        val enabled = check("Enabled", b.enabled)
+        label("Channel", small = true)
+        val channel = choice(Channel.entries.map { it.id }, b.channel.id)
+        if (b.source == "bundled") {
+            for (i in 0 until channel.childCount) channel.getChildAt(i).isEnabled = false
         }
-        return out
+        label("Max levels per run (empty = the runner default)", small = true)
+        val maxLevels = field(b.maxLevels?.toString() ?: "", "25", number = true)
+        label("Target level (stop at)", small = true)
+        val target = field(b.targetLevel?.takeIf { it > 0 }?.toString() ?: "", "e.g. 331", number = true)
+        label("The bot stops once the game shows this level, before playing it. Empty = no target.", small = true)
+        row(
+            button("Save", Kind.PRIMARY) {
+                val max = optionalNumber(maxLevels.text.toString(), "Max levels") ?: return@button
+                val tgt = optionalNumber(target.text.toString(), "Target level") ?: return@button
+                val now = host.config()
+                if (now.bot(b.name) == null) {
+                    alert("Not saved", "${b.name} is no longer configured"); return@button
+                }
+                val updated = now.bots.map {
+                    if (it.name != b.name) it else it.copy(
+                        enabled = enabled.isChecked,
+                        channel = Channel.parse(selected(channel) ?: "") ?: it.channel,
+                        maxLevels = max.value,
+                        targetLevel = tgt.value?.takeIf { v -> v > 0 },
+                    )
+                }
+                saveConfig(now.copy(bots = updated), "Saved ${b.name}")
+            },
+            button("Remove", Kind.DANGER) {
+                confirm("Remove ${b.name} from this manager? Installed versions stay on disk until the next cleanup.") {
+                    val now = host.config()
+                    saveConfig(now.copy(bots = now.bots.filter { it.name != b.name }), "Removed ${b.name}")
+                }
+            },
+        )
     }
+
+    /** A number field's value: empty = none. Returns null (after an alert) when it is not a whole number. */
+    private class NumberInput(val value: Long?)
+
+    private fun optionalNumber(text: String, what: String): NumberInput? {
+        val t = text.trim()
+        if (t.isEmpty()) return NumberInput(null)
+        val n = t.toLongOrNull()
+        if (n == null || n < 0) {
+            alert("Not saved", "$what must be a whole number (or empty)"); return null
+        }
+        return NumberInput(n)
+    }
+
+    private fun saveConfig(cfg: ManagerConfig, ok: String) {
+        val errors = host.saveConfig(cfg)
+        if (errors.isEmpty()) {
+            toast(ok); render()
+        } else alert("Not saved", errors.joinToString("\n"))
+    }
+
+    /** Horizontal radio choice; read it back with [selected]. */
+    private fun choice(options: List<String>, current: String): RadioGroup {
+        val group = RadioGroup(this@MainActivity).apply { orientation = RadioGroup.HORIZONTAL }
+        for (o in options) {
+            val rb = RadioButton(this@MainActivity).apply {
+                id = View.generateViewId(); text = o; tag = o
+                setTextColor(Palette.TEXT); buttonTintList = toggleTint(); setPadding(dp(4), 0, dp(16), 0)
+            }
+            group.addView(rb)
+            if (o == current) group.check(rb.id)
+        }
+        addToCard(group)
+        return group
+    }
+
+    private fun selected(group: RadioGroup): String? =
+        group.findViewById<RadioButton>(group.checkedRadioButtonId)?.tag as? String
 
     // ---- small view helpers ----------------------------------------------------------------
 
@@ -622,5 +737,7 @@ class MainActivity : Activity() {
         val WARN = Color.parseColor("#F7931A")
         val BAD = Color.parseColor("#CF202F")
         val NEUTRAL = Color.parseColor("#8A919E")
+        /** Lighter brand blue: readable as pill text on the dark canvas. */
+        val INFO = Color.parseColor("#578BFA")
     }
 }

@@ -14,7 +14,7 @@ import java.net.URL
  * and the redirected request (signed release-storage URL) never carries the token. The token is
  * never logged and is redacted from [toString].
  */
-class GitHubClient(apiBase: String, token: String?) : ReleaseSource, GitHubWrite {
+class GitHubClient(apiBase: String, token: String?) : ReleaseSource, GitHubWrite, RepoLister {
     private val apiBase = apiBase.trimEnd('/')
     private val uploadBase = uploadBase(apiBase)
     private val token: String? = token?.trim()?.takeIf { it.isNotEmpty() }
@@ -112,6 +112,19 @@ class GitHubClient(apiBase: String, token: String?) : ReleaseSource, GitHubWrite
     override fun listReleases(repo: String): List<Release> {
         val what = "list releases of $repo"
         return objects(jsonCall(what, "GET", "/repos/$repo/releases?per_page=50", null, setOf(200)), what).map(Release::fromJson)
+    }
+
+    /** Repositories the token can read, most recently updated first (`GET /user/repos`). */
+    override fun listRepos(): List<RepoInfo> {
+        if (token == null) fail("listing your repositories needs a GitHub token")
+        val what = "list repositories"
+        val out = mutableListOf<RepoInfo>()
+        for (page in 1..MAX_REPO_PAGES) {
+            val list = objects(jsonCall(what, "GET", "/user/repos?per_page=100&sort=updated&page=$page", null, setOf(200)), what)
+            out += list.mapNotNull(RepoInfo::fromJson)
+            if (list.size < 100) break
+        }
+        return out
     }
 
     override fun download(repo: String, asset: ReleaseAsset, out: OutputStream, maxBytes: Long): Long {
@@ -222,6 +235,8 @@ class GitHubClient(apiBase: String, token: String?) : ReleaseSource, GitHubWrite
     companion object {
         const val USER_AGENT = "bot-manager-android/" + MANAGER_VERSION
         private val REDIRECTS = setOf(301, 302, 303, 307, 308)
+        /** Discovery looks at the 300 most recently updated repositories at most. */
+        private const val MAX_REPO_PAGES = 3
 
         /** Percent-encodes a URL query value (RFC 3986 unreserved characters pass through). */
         fun queryValue(s: String): String = buildString {
