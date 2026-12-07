@@ -35,6 +35,7 @@ Reusable, language-independent agent instructions and deterministic tooling for 
   - `check_config.py`: static config & cross-reference linter (`python tools/bot-kit/check_config.py`).
   - `apk_recon.py`: read-only stdlib upfront APK recon helper (engine/ABI, plaintext vs. packed assets, UI dialog/popup symbols, game mechanic/feature symbols, bundled ad SDKs).
   - `game_cache.py`: deterministic SHA-256 inventory/snapshot helper for `data/app/game/` and `data/data/game/` (Python 3.9+).
+  - `release_manifest.py`: zero-dependency release manifest tool. `build` finalizes a template `bot.json` from the files in `dist/` (version, file names, SHA-256, size, and `SHA256SUMS.txt`). `validate` checks a manifest against `protocols/bot-contract.md` (`--template` accepts placeholders; `--dist` verifies the files).
   - `run_check.py`: revision-linked validation runner with local log capture under `artifacts/validation/`.
   - `tests/`: helper unit tests (`python -m unittest discover -s tools/bot-kit/tests -v`).
 - `tools/mumu_env.py`: optional Windows MuMu Player 12 helper (`status`, `start`, `stop`, `adb`, `screenshot`, `root-check`, `su`, `packages`, `evdev-info`, `pull-apk`) for live emulator E2E testing.

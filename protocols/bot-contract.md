@@ -93,6 +93,8 @@ Manager rules:
 - Do not start a bot when the installed game's `versionCode` is not in `versionCodes`, unless the device opted in to untested versions. In that case the manager passes `--allow-untested-version`.
 - On a `root: required` bot, skip devices without root.
 
+Release tooling: keep a template `bot.json` in the bot repo, using the source version in file names and zero `sha256`/`size`. Check it with `python tools/bot-kit/release_manifest.py validate --template bot.json`. Release CI copies the built files into `dist/` and runs `release_manifest.py build --manifest bot.json --version <tag version> --dist dist`. That sets `version` and versions the file names, fills in the real `sha256` and `size`, and writes `dist/bot.json` plus `dist/SHA256SUMS.txt` in `sha256sum` format. CI then runs `release_manifest.py validate dist/bot.json --dist dist` before publishing. A SemVer pre-release version (`-beta.N`) is published as a GitHub pre-release, which is the beta channel. A plain `X.Y.Z` is stable, and only the user promotes to stable.
+
 ## Run protocol
 
 ### Invocation
