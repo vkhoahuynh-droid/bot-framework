@@ -1,7 +1,7 @@
 //! State-machine tests ported from `rust-android-driver/src/ad.rs`, plus iOS (no Back),
 //! exclusion-zone, custom-detector and telemetry coverage.
 
-use bot_ad_closer::image::fixtures::{draw_disc, draw_x, WHITE};
+use bot_ad_closer::image::fixtures::{draw_chevron, draw_disc, draw_x, WHITE};
 use bot_ad_closer::{
     handle_ad_focus, handle_ad_focus_with_pipeline, is_billing_component, AdConfig, AdEvidence,
     AdFocus, AdHost, AdOutcome, Candidate, Detector, DetectorKind, DetectorPipeline, ExclusionZone,
@@ -272,6 +272,54 @@ fn in_game_billing_activity_blames_last_tap_and_presses_back() {
     assert!(near(dev.taps[1], 60, 60), "{:?}", dev.taps);
 }
 
+#[test]
+fn stuck_external_screen_times_out_and_gives_up_with_evidence() {
+    let store = AdFocus::External("com.android.vending/.AssetBrowserActivity".into());
+    let mut dev = Mock::new(vec![store], vec![RgbImage::new(120, 200, WHITE)]);
+    let cfg = AdConfig {
+        timeout_ms: 10_000,
+        ..AdConfig::default()
+    };
+    let out = handle_ad_focus(&mut dev, &cfg, &mut SplitMixRng::new(12));
+    assert!(
+        matches!(out, Ok(AdOutcome::GaveUp { elapsed_ms }) if elapsed_ms > cfg.timeout_ms),
+        "{out:?}"
+    );
+    assert!(dev.returns > 0);
+    assert!(dev.backs > 0);
+    assert!(dev.taps.is_empty());
+    assert_eq!(dev.recorded, vec!["ad_without_known_control".to_string()]);
+    assert!(
+        dev.details[0].starts_with("activity=com.android.vending/.AssetBrowserActivity "),
+        "{}",
+        dev.details[0]
+    );
+    assert!(dev.details[0].contains(" redirects="), "{}", dev.details[0]);
+}
+
+#[test]
+fn stuck_android_hostile_billing_activity_times_out_and_gives_up_with_evidence() {
+    let billing = AdFocus::GameAd("com.android.billingclient.api.ProxyBillingActivity".into());
+    let mut dev = Mock::new(vec![billing], vec![RgbImage::new(120, 200, WHITE)]);
+    let cfg = AdConfig {
+        timeout_ms: 10_000,
+        ..AdConfig::default()
+    };
+    let out = handle_ad_focus(&mut dev, &cfg, &mut SplitMixRng::new(13));
+    assert!(
+        matches!(out, Ok(AdOutcome::GaveUp { elapsed_ms }) if elapsed_ms > cfg.timeout_ms),
+        "{out:?}"
+    );
+    assert!(dev.backs > 0);
+    assert!(dev.taps.is_empty());
+    assert_eq!(dev.recorded, vec!["ad_without_known_control".to_string()]);
+    assert!(
+        dev.details[0].starts_with("activity=com.android.billingclient.api.ProxyBillingActivity "),
+        "{}",
+        dev.details[0]
+    );
+}
+
 // ---- iOS mode (no system Back) ----
 
 #[test]
@@ -413,7 +461,13 @@ fn custom_detector_is_registered_and_tapped_in_priority_order() {
     let pipeline = DetectorPipeline::default_pipeline().with_detector(MagentaSquare);
     assert_eq!(
         pipeline.detector_ids(),
-        vec!["close_x", "skip_glyph", "corner_disc", "magenta_square"]
+        vec![
+            "close_x",
+            "skip_glyph",
+            "corner_disc",
+            "corner_chevron",
+            "magenta_square"
+        ]
     );
     let found = pipeline.scan(&frame);
     assert_eq!(found.len(), 1);
@@ -435,6 +489,31 @@ fn custom_detector_is_registered_and_tapped_in_priority_order() {
     assert!(matches!(out, Ok(AdOutcome::Closed { .. })), "{out:?}");
     assert_eq!(dev.taps.len(), 1);
     assert!(near(dev.taps[0], 264, 104), "{:?}", dev.taps);
+}
+
+#[test]
+fn corner_chevron_redirect_allows_revealed_close_x_in_same_corner() {
+    // Ad shows "Open Store ⌄" / "Open Website ⌄" pill in the top-right; tapping it opens the
+    // store, we return to the ad, and now a real close "X" appears in that same corner.
+    let mut pill = RgbImage::new(540, 960, WHITE);
+    for y in 30..74 {
+        for x in 360..520 {
+            pill.set_pixel(x, y, (28, 36, 40));
+        }
+    }
+    draw_chevron(&mut pill, 495, 52, 18, (240, 240, 240));
+
+    let store = AdFocus::External("com.android.vending/.AssetBrowserActivity".into());
+    let mut dev = Mock::new(
+        vec![ad(), store, ad(), AdFocus::Game],
+        vec![pill, x_frame()],
+    );
+    let out = handle_ad_focus(&mut dev, &AdConfig::default(), &mut SplitMixRng::new(14));
+    assert!(matches!(out, Ok(AdOutcome::Closed { .. })), "{out:?}");
+    assert_eq!(dev.returns, 1);
+    assert_eq!(dev.taps.len(), 2, "{:?}", dev.taps);
+    assert!(near(dev.taps[0], 495, 52), "{:?}", dev.taps);
+    assert!(near(dev.taps[1], 500, 50), "{:?}", dev.taps);
 }
 
 // ---- Telemetry ----

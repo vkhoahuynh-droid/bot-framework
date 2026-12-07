@@ -19,18 +19,19 @@ pub fn find_skip_glyph(img: &RgbImage) -> Option<(i32, i32, f32)> {
         return None;
     }
     let scale = (w as f32 / 540.0).max(0.5);
+    let step = (scale.round() as i32).max(1);
     let ymax = ((h as f32 * 0.1) as i32).min(h);
-    let lum: Vec<f32> = (0..ymax * w)
-        .map(|i| img.lum((i % w) as u32, (i / w) as u32))
+    let lum: Vec<f64> = (0..ymax * w)
+        .map(|i| img.lum((i % w) as u32, (i / w) as u32) as f64)
         .collect();
     let corners = [(0, (w as f32 * 0.2) as i32), ((w as f32 * 0.8) as i32, w)];
     let mut best: Option<(i32, i32, f32)> = None;
     let (s_min, s_max) = ((7.0 * scale).round() as i32, (16.0 * scale).round() as i32);
-    for s in s_min..=s_max {
+    for s in (s_min..=s_max).step_by(step as usize) {
         // Template: 2s x 2s patch with the s x s glyph centred; 1 = glyph, 0 = background.
         let p = 2 * s;
         let o = s / 2;
-        let mut t = vec![0.0f32; (p * p) as usize];
+        let mut t = vec![0.0f64; (p * p) as usize];
         for y in 0..s {
             for x in 0..s {
                 let fx = (x as f32 + 0.5) / s as f32;
@@ -42,18 +43,19 @@ pub fn find_skip_glyph(img: &RgbImage) -> Option<(i32, i32, f32)> {
                 }
             }
         }
-        let n = t.len() as f32;
-        let mt = t.iter().sum::<f32>() / n;
-        let dt: Vec<f32> = t.iter().map(|v| v - mt).collect();
-        let nt = dt.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let n = t.len() as f64;
+        let mt = t.iter().sum::<f64>() / n;
+        let dt: Vec<f64> = t.iter().map(|v| v - mt).collect();
+        let nt = dt.iter().map(|v| v * v).sum::<f64>().sqrt();
         // Real controls sit inside the screen; text cut by the screen edge can look like ▶|.
         // Keep the glyph at least 2% of the width from both edges.
         let edge = (w as f32 * 0.02).round() as i32;
         let (x_min, x_max) = (edge - o, w - edge - o - s);
         for &(cx0, cx1) in &corners {
-            for y0 in 0..(ymax - p).max(0) {
-                for x0 in cx0.max(x_min)..(cx1 - p).max(cx0).min(x_max + 1) {
-                    let (mut sum, mut sum2, mut cross) = (0.0f32, 0.0f32, 0.0f32);
+            for y0 in (0..(ymax - p).max(0)).step_by(step as usize) {
+                for x0 in (cx0.max(x_min)..(cx1 - p).max(cx0).min(x_max + 1)).step_by(step as usize)
+                {
+                    let (mut sum, mut sum2, mut cross) = (0.0f64, 0.0f64, 0.0f64);
                     for j in 0..p {
                         let row = ((y0 + j) * w + x0) as usize;
                         let trow = (j * p) as usize;
@@ -65,17 +67,17 @@ pub fn find_skip_glyph(img: &RgbImage) -> Option<(i32, i32, f32)> {
                         }
                     }
                     let var = sum2 - sum * sum / n;
-                    if var < 1e-3 {
+                    if var < 1e-2 {
                         continue;
                     }
-                    let score = cross / (var.sqrt() * nt);
+                    let score = (cross / (var.sqrt() * nt)) as f32;
                     if score < SKIP_GLYPH_MIN_SCORE || best.is_some_and(|b| score <= b.2) {
                         continue;
                     }
                     // A control sits on a clean patch (disc or plain bar): the background part
                     // of the patch is uniform compared with the glyph's contrast. Strokes of
                     // large banner text have other strokes around them.
-                    let (mut gs, mut gn, mut bs, mut bs2, mut bn) = (0.0f32, 0.0f32, 0.0, 0.0, 0.0);
+                    let (mut gs, mut gn, mut bs, mut bs2, mut bn) = (0.0f64, 0.0f64, 0.0, 0.0, 0.0);
                     for j in 0..p {
                         let row = ((y0 + j) * w + x0) as usize;
                         for i in 0..p as usize {
@@ -93,7 +95,7 @@ pub fn find_skip_glyph(img: &RgbImage) -> Option<(i32, i32, f32)> {
                     let bm = bs / bn;
                     let bsd = (bs2 / bn - bm * bm).max(0.0).sqrt();
                     let contrast = (gs / gn - bm).abs();
-                    if bsd > 0.35 * contrast {
+                    if contrast < 15.0 || bsd > 0.35 * contrast {
                         continue;
                     }
                     best = Some((x0 + s, y0 + s, score));

@@ -1,14 +1,13 @@
-# bot-ad-closer fixture manifest (tab-separated, parsed by tests/fixture_suite.rs).
+# bot-ad-closer real captured fixture manifest (tab-separated, parsed by tests/fixture_suite.rs).
+# Synthetic test cases are generated in memory in tests/fixture_suite.rs.
 # Lines starting with '#' and blank lines are ignored.
 # Columns: file<TAB>case<TAB>kind<TAB>x<TAB>y<TAB>tol<TAB>note
-#   file  path relative to fixtures/ (binary PPM P6, 8-bit)
+#   file  path relative to fixtures/ (PNG at original capture resolution, e.g. captured/...)
 #   case  positive | negative
 #   kind  expected DetectorKind::as_str() (close_x, skip_glyph, corner_disc, or a custom name); '-' for negative
 #   x y   expected tap target in frame pixels; '-' for negative
 #   tol   max |dx| and |dy| in px; '-' for negative
 #   note  free text (source game, ad network, date)
-synthetic/close_x_top_right.ppm	positive	close_x	250	25	3	synthetic thin X at half scale
-synthetic/skip_glyph_dark.ppm	positive	skip_glyph	252	20	3	synthetic light skip glyph on black
-synthetic/corner_disc_top_left.ppm	positive	corner_disc	30	30	3	synthetic faded disc on white end card
-synthetic/negative_plain_white.ppm	negative	-	-	-	-	blank frame
-synthetic/negative_game_texture.ppm	negative	-	-	-	-	busy game-art texture in the top band
+captured/meta_open_website_pill.png	positive	corner_chevron	980	165	30	fillwords, Meta AudienceNetwork "Open Website v" pill, 2026-12-07
+captured/meta_redfin_skip_disc.png	positive	skip_glyph	994	166	20	fillwords, Meta AudienceNetwork Redfin skip disc, 2026-12-07
+captured/meta_pemco_no_control.png	negative	-	-	-	-	fillwords, Meta AudienceNetwork PEMCO end-card with no control, 2026-12-07

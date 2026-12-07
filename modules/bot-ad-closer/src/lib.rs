@@ -32,9 +32,10 @@ pub mod state_machine;
 pub mod telemetry;
 
 pub use detectors::{
-    find_close_x, find_corner_disc_button, find_skip_glyph, Candidate, CloseXDetector,
-    CornerDiscDetector, Detector, DetectorKind, DetectorPipeline, ExclusionZone, SkipGlyphDetector,
-    CLOSE_X_MIN_SCORE, CORNER_DISC_MIN_SCORE, SKIP_GLYPH_MIN_SCORE,
+    find_close_x, find_corner_chevron, find_corner_disc_button, find_skip_glyph, Candidate,
+    CloseXDetector, CornerChevronDetector, CornerDiscDetector, Detector, DetectorKind,
+    DetectorPipeline, ExclusionZone, SkipGlyphDetector, CLOSE_X_MIN_SCORE,
+    CORNER_CHEVRON_MIN_SCORE, CORNER_DISC_MIN_SCORE, SKIP_GLYPH_MIN_SCORE,
 };
 pub use image::RgbImage;
 pub use rng::{jitter_tap, AdRng, SplitMixRng};

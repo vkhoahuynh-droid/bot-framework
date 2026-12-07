@@ -8,8 +8,9 @@ pub const CORNER_DISC_MIN_SCORE: f32 = 22.0;
 
 /// Finds a small round control in the top corners (skip or close), including faded ones
 /// such as a light-grey disc on a white end card: a uniform disc, a uniform but different
-/// surround, and a contrasting glyph inside. Pill-shaped chips ("▶| Open Store") fail the
-/// uniform-surround test, which keeps the detector off store-redirect traps.
+/// surround, and a contrasting glyph inside. Pill-shaped chips ("Open Store ⌄" /
+/// "Open Website ⌄") fail the uniform-surround test and are handled at lower priority by
+/// [`super::CornerChevronDetector`].
 pub fn find_corner_disc_button(img: &RgbImage) -> Option<(i32, i32, f32)> {
     let w = img.width as i32;
     let h = img.height as i32;

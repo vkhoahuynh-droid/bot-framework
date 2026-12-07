@@ -88,6 +88,22 @@ pub mod fixtures {
         draw_skip(img, cx, cy, r * 2 / 3, (40, 40, 40));
     }
 
+    /// Downward chevron ("⌄") of width `s` with its box centred at (cx, cy).
+    pub fn draw_chevron(img: &mut RgbImage, cx: i32, cy: i32, s: i32, ink: (u8, u8, u8)) {
+        for y in 0..s {
+            for x in 0..s {
+                let fx = (x as f32 + 0.5) / s as f32;
+                let fy = (y as f32 + 0.5) / s as f32;
+                if (0.10..=0.90).contains(&fx) {
+                    let expected_y = 0.68 - (fx - 0.50).abs() * (0.40 / 0.38);
+                    if (fy - expected_y).abs() <= 0.11 {
+                        img.set_pixel((cx - s / 2 + x) as u32, (cy - s / 2 + y) as u32, ink);
+                    }
+                }
+            }
+        }
+    }
+
     /// Deterministic busy texture (stands in for game art) in the top band.
     pub fn noisy(w: u32, h: u32, seed: u64) -> RgbImage {
         let mut rng = SplitMixRng::new(seed);

@@ -7,10 +7,12 @@
 //! ad frame a bot captures (positive or negative) belongs in `fixtures/`.
 
 pub mod close_x;
+pub mod corner_chevron;
 pub mod corner_disc;
 pub mod skip_glyph;
 
 pub use close_x::{find_close_x, CloseXDetector, CLOSE_X_MIN_SCORE};
+pub use corner_chevron::{find_corner_chevron, CornerChevronDetector, CORNER_CHEVRON_MIN_SCORE};
 pub use corner_disc::{find_corner_disc_button, CornerDiscDetector, CORNER_DISC_MIN_SCORE};
 pub use skip_glyph::{find_skip_glyph, SkipGlyphDetector, SKIP_GLYPH_MIN_SCORE};
 
@@ -23,6 +25,7 @@ pub enum DetectorKind {
     CloseX,
     SkipGlyph,
     CornerDisc,
+    CornerChevron,
     /// A bot-specific detector; the string is a stable, grep-friendly name.
     Custom(&'static str),
 }
@@ -33,6 +36,7 @@ impl DetectorKind {
             DetectorKind::CloseX => "close_x",
             DetectorKind::SkipGlyph => "skip_glyph",
             DetectorKind::CornerDisc => "corner_disc",
+            DetectorKind::CornerChevron => "corner_chevron",
             DetectorKind::Custom(name) => name,
         }
     }
@@ -113,12 +117,14 @@ impl DetectorPipeline {
         }
     }
 
-    /// Built-in order: close X, skip glyph, corner disc (same as the driver's ad handler).
+    /// Built-in order: close X, skip glyph, corner disc, corner chevron (lowest priority so
+    /// real close/skip controls are always preferred over "Open Store ⌄" / "Open Website ⌄").
     pub fn default_pipeline() -> Self {
         Self::empty()
             .with_detector(CloseXDetector)
             .with_detector(SkipGlyphDetector)
             .with_detector(CornerDiscDetector)
+            .with_detector(CornerChevronDetector)
     }
 
     /// Appends a detector at the lowest priority.
@@ -191,10 +197,11 @@ mod tests {
     fn default_pipeline_order_and_kind_names() {
         assert_eq!(
             DetectorPipeline::default().detector_ids(),
-            vec!["close_x", "skip_glyph", "corner_disc"]
+            vec!["close_x", "skip_glyph", "corner_disc", "corner_chevron"]
         );
         assert_eq!(DetectorKind::Custom("coin_x").as_str(), "coin_x");
         assert_eq!(DetectorKind::CornerDisc.to_string(), "corner_disc");
+        assert_eq!(DetectorKind::CornerChevron.to_string(), "corner_chevron");
     }
 
     #[test]
