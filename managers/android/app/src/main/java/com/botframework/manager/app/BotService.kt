@@ -13,6 +13,8 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
+import android.provider.Settings
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -20,7 +22,9 @@ import androidx.core.content.ContextCompat
 import com.botframework.manager.R
 import com.botframework.manager.core.Channel
 import com.botframework.manager.core.Manager
+import com.botframework.manager.core.ManagerConfig
 import com.botframework.manager.core.ManagerException
+import com.botframework.manager.core.OverlayState
 import com.botframework.manager.core.Util
 import com.botframework.manager.core.text
 import java.util.concurrent.Executors
@@ -42,12 +46,14 @@ class BotService : Service() {
     @Volatile private var pending = 0
     @Volatile private var generation = 0
     private var wakeLock: PowerManager.WakeLock? = null
+    private lateinit var overlay: FloatingOverlay
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         host = Host.get(this)
+        overlay = FloatingOverlay(this)
         createChannel()
     }
 
@@ -58,6 +64,7 @@ class BotService : Service() {
                 generation++
                 host.scheduleEnabled = false
                 host.cancel.set(true)
+                clearOverlay()
                 host.log("[service] stop requested")
                 tick?.cancel(false)
                 stopIfIdle()
@@ -71,6 +78,7 @@ class BotService : Service() {
                 host.log("[service] scheduler off")
                 stopIfIdle()
             }
+            ACTION_OVERLAY_SYNC -> syncOverlay()
             ACTION_TASK -> intent.getStringExtra(EXTRA_TASK)?.let { enqueue(it, intent.getStringExtra(EXTRA_BOT), intent.getStringExtra(EXTRA_CHANNEL)) }
             else -> {} // restart after process death or boot: just resume the scheduler
         }
@@ -129,14 +137,28 @@ class BotService : Service() {
                 TASK_RUN -> {
                     host.cancel.set(false)
                     status(if (bot != null) "Running $bot" else "Running all bots")
-                    val records = mgr.runOnce(bot, host.cancel) { live ->
-                        if (live.event != null) {
-                            status("${live.bot}: ${live.event["event"]}" + (live.event["level"]?.let { " $it" } ?: ""))
+                    // Floating panel state for the bot running now (worker thread only).
+                    var panel: OverlayState? = bot?.let { startPanel(cfg, it) }
+                    panel?.let(::pushOverlay)
+                    try {
+                        val records = mgr.runOnce(bot, host.cancel) { live ->
+                            var p = panel
+                            if (p == null || p.bot != live.bot) p = startPanel(cfg, live.bot)
+                            if (live.event != null) {
+                                status("${live.bot}: ${live.event["event"]}" + (live.event["level"]?.let { " $it" } ?: ""))
+                                p = p.onEvent(live.event)
+                            }
+                            if (p != panel) {
+                                panel = p
+                                pushOverlay(p)
+                            }
+                            host.log("[${live.bot}] ${live.line.take(400)}")
                         }
-                        host.log("[${live.bot}] ${live.line.take(400)}")
+                        if (bot == null) host.lastPassTs = Util.nowMs()
+                        host.log("[pass] ${records.size} run(s): " + records.joinToString { "${it.bot}=${it.outcome}" })
+                    } finally {
+                        clearOverlay()
                     }
-                    if (bot == null) host.lastPassTs = Util.nowMs()
-                    host.log("[pass] ${records.size} run(s): " + records.joinToString { "${it.bot}=${it.outcome}" })
                 }
                 TASK_REPORT -> {
                     status("Reporting triage")
@@ -204,6 +226,30 @@ class BotService : Service() {
         }
     }
 
+    private fun startPanel(cfg: ManagerConfig, bot: String): OverlayState =
+        OverlayState.start(bot, cfg.bot(bot)?.targetLevel, SystemClock.elapsedRealtime())
+
+    private fun overlayAllowed(): Boolean = host.overlayEnabled && Settings.canDrawOverlays(this)
+
+    /** Publishes the panel state and shows it over the game when the user allows it. */
+    private fun pushOverlay(state: OverlayState) {
+        // After Stop, late stdout lines must not bring the panel back.
+        if (host.cancel.get()) return
+        host.setOverlay(state)
+        if (overlayAllowed()) overlay.show(state) else overlay.hide()
+    }
+
+    private fun clearOverlay() {
+        host.setOverlay(null)
+        overlay.hide()
+    }
+
+    /** Applies the current toggle and permission to a running bot's panel. */
+    private fun syncOverlay() {
+        val s = host.activeOverlay
+        if (s != null && overlayAllowed()) overlay.show(s) else overlay.hide()
+    }
+
     private fun toast(s: String) {
         Handler(Looper.getMainLooper()).post { Toast.makeText(applicationContext, s, Toast.LENGTH_LONG).show() }
     }
@@ -237,6 +283,8 @@ class BotService : Service() {
 
     override fun onDestroy() {
         host.cancel.set(true)
+        host.setOverlay(null)
+        overlay.destroy()
         tick?.cancel(false)
         ticker.shutdownNow()
         worker.shutdown()
@@ -283,6 +331,8 @@ class BotService : Service() {
         const val ACTION_STOP = "com.botframework.manager.STOP"
         const val ACTION_SCHEDULE_ON = "com.botframework.manager.SCHEDULE_ON"
         const val ACTION_SCHEDULE_OFF = "com.botframework.manager.SCHEDULE_OFF"
+        /** Re-applies the floating panel toggle / permission to the bot running now. */
+        const val ACTION_OVERLAY_SYNC = "com.botframework.manager.OVERLAY_SYNC"
         const val EXTRA_TASK = "task"
         const val EXTRA_BOT = "bot"
         const val EXTRA_CHANNEL = "channel"

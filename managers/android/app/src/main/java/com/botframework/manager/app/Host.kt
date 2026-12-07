@@ -9,6 +9,7 @@ import com.botframework.manager.core.GitHubClient
 import com.botframework.manager.core.Manager
 import com.botframework.manager.core.ManagerConfig
 import com.botframework.manager.core.ManagerException
+import com.botframework.manager.core.OverlayState
 import com.botframework.manager.core.Util
 import com.botframework.manager.core.text
 import java.io.File
@@ -55,6 +56,19 @@ class Host(private val ctx: Context) {
     var lastPollTs: Long
         get() = prefs.getLong("last_poll_ts", 0)
         set(v) = prefs.edit().putLong("last_poll_ts", v).apply()
+    /** Show the floating status panel over the game while a bot runs (needs the overlay permission). */
+    var overlayEnabled: Boolean
+        get() = prefs.getBoolean("overlay_enabled", true)
+        set(v) = prefs.edit().putBoolean("overlay_enabled", v).apply()
+
+    /** What the floating panel shows for the bot running now; null when no bot runs. */
+    @Volatile var activeOverlay: OverlayState? = null
+        private set
+
+    fun setOverlay(state: OverlayState?) {
+        activeOverlay = state
+        changed()
+    }
 
     fun addListener(l: () -> Unit) = listeners.add(l)
     fun removeListener(l: () -> Unit) = listeners.remove(l)

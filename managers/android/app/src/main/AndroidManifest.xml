@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Floating status panel over the game while a bot runs (the user grants it in Settings). -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- The game package comes from each bot's bot.json at runtime, so it cannot be listed in
          <queries>. The manager reads the installed versionCode to enforce the versionCodes gate. -->
     <uses-permission

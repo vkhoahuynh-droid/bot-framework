@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -134,6 +135,8 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         host.addListener(onChange)
+        // Back from the overlay permission screen: show the panel for a bot that is already running.
+        if (host.activeOverlay != null) syncOverlayIfBusy()
         if (tab != Tab.SETTINGS) render()
     }
 
@@ -221,6 +224,7 @@ class MainActivity : Activity() {
                 if (host.scheduleEnabled) button("Scheduler off") { BotService.action(this@MainActivity, BotService.ACTION_SCHEDULE_OFF); render() }
                 else button("Scheduler on", Kind.PRIMARY) { BotService.action(this@MainActivity, BotService.ACTION_SCHEDULE_ON); render() },
             )
+            overlayControls()
             val pendingTriage = mgr?.let { runCatching { it.triage.pendingCount() }.getOrDefault(0) } ?: 0
             label("Fix loop: ${if (cfg.fixLoop.enabled) "on" else "off"}; $pendingTriage run(s) waiting for triage" +
                 if (!host.secrets.hasToken()) " (no GitHub token saved)" else "")
@@ -238,6 +242,35 @@ class MainActivity : Activity() {
         val lastLabels = mutableMapOf<String, String>()
         mgr?.collector?.history(50)?.asReversed()?.forEach { r -> r.lastLevelLabel?.let { lastLabels.putIfAbsent(r.bot, it) } }
         for (b in cfg.bots) botCard(b, store, lastLabels[b.name])
+    }
+
+    /** Floating status panel: permission, on/off toggle. A running bot's panel follows the toggle at once. */
+    private fun overlayControls() {
+        val granted = Settings.canDrawOverlays(this@MainActivity)
+        when {
+            !granted -> badgeLine("Floating panel", "permission needed", WARN)
+            host.overlayEnabled -> badgeLine("Floating panel", "on (shown over the game while a bot runs)", GOOD)
+            else -> badgeLine("Floating panel", "off", NEUTRAL)
+        }
+        row(
+            if (!granted) button("Grant overlay permission", Kind.PRIMARY) {
+                runCatching {
+                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                }.onFailure { toast("Cannot open the overlay permission screen: ${it.message}") }
+            } else if (host.overlayEnabled) button("Overlay off") { setOverlayEnabled(false) }
+            else button("Overlay on", Kind.PRIMARY) { setOverlayEnabled(true) },
+        )
+    }
+
+    private fun setOverlayEnabled(on: Boolean) {
+        host.overlayEnabled = on
+        syncOverlayIfBusy()
+        render()
+    }
+
+    /** Lets a running bot's panel pick up a new toggle or a just-granted permission. */
+    private fun syncOverlayIfBusy() {
+        if (host.busy) runCatching { BotService.action(this@MainActivity, BotService.ACTION_OVERLAY_SYNC) }
     }
 
     private fun discover() {
