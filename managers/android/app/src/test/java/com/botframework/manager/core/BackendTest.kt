@@ -92,7 +92,12 @@ class BackendTest {
         assertEquals("elf", String(sh.stdins.last()!!))
         assertEquals(listOf("report.json" to 12L, "unknown/1_unknown_screen.png" to 5L, "last stuck.png" to 9L), d.list("/data/local/tmp/bot-manager/runs/f/r1"))
         val p = d.start(LaunchSpec("/data/local/tmp/bot-manager/runs/f/r1", "/bin/bot", listOf("--x")))
-        assertTrue(sh.commands.last(), sh.commands.last() == "spawn:sh /data/local/tmp/bot-manager/runs/f/r1/.launch.sh")
+        // Root: global mount namespace (KernelSU "Inherited" would hide the game's /data/data).
+        assertEquals(
+            "spawn:if nsenter -t 1 -m -- true 2>/dev/null; then exec nsenter -t 1 -m -- sh /data/local/tmp/bot-manager/runs/f/r1/.launch.sh; else exec sh /data/local/tmp/bot-manager/runs/f/r1/.launch.sh; fi",
+            sh.commands.last(),
+        )
+        assertEquals("sh /x/.launch.sh", ShellDevice.launchCommand(BackendKind.SHIZUKU, "/x/.launch.sh"))
         p.killTree()
         assertEquals("kill -9 4400 4321 2>/dev/null; exit 0", sh.commands.last())
         d.fixOwnership()

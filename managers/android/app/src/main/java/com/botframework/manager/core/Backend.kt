@@ -256,7 +256,7 @@ class ShellDevice(private val shell: PrivilegedShell) : DeviceFiles {
         mkdirs(spec.runDir)
         val launcher = "${spec.runDir}/${RemoteLayout.LAUNCH_FILE}"
         writeFile(launcher, ByteArrayInputStream(spec.script().toByteArray()), executable = true)
-        val p = shell.spawn("sh ${Sh.quote(launcher)}")
+        val p = shell.spawn(launchCommand(shell.kind, launcher))
         return object : BotProcess {
             override val stdout get() = p.stdout
             override val stderr get() = p.stderr
@@ -278,6 +278,22 @@ class ShellDevice(private val shell: PrivilegedShell) : DeviceFiles {
     }
 
     companion object {
+        /**
+         * How the bot is started. A root bot runs in the global (init) mount namespace: KernelSU's
+         * default "Inherited" profile would keep it in this app's namespace, where Android 11+
+         * app-data isolation hides every other app's `/data/data` (the game's files look missing).
+         * Falls back to a plain start when `nsenter` is missing or refused. `exec` keeps the pid
+         * the launcher records.
+         */
+        fun launchCommand(kind: BackendKind, launcher: String): String {
+            val l = Sh.quote(launcher)
+            return if (kind == BackendKind.ROOT) {
+                "if nsenter -t 1 -m -- true 2>/dev/null; then exec nsenter -t 1 -m -- sh $l; else exec sh $l; fi"
+            } else {
+                "sh $l"
+            }
+        }
+
         /** Parses `<size> <relative path>` lines; drops anything that is not a safe top-level or `unknown/` name. */
         fun parseListing(text: String): List<Pair<String, Long>> = text.lines().mapNotNull { line ->
             val t = line.trim()
