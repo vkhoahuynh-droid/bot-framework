@@ -1,0 +1,17 @@
+# Gradle and Android build output, local SDK paths, IDE files and built packages.
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+.kotlin/
+captures/
+*.apk
+*.aab
+*.ap_
+*.keystore
+*.jks
+# Prebuilt bot binaries are build inputs a user drops in locally; never commit them.
+app/src/main/jniLibs/**/*.so
+app/src/main/assets/bundled/

@@ -1,0 +1,266 @@
+package com.botframework.manager.app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.botframework.manager.R
+import com.botframework.manager.core.Channel
+import com.botframework.manager.core.Util
+import com.botframework.manager.core.text
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+
+/**
+ * Foreground service that does all manager work off the UI: sync, run now, report triage, and
+ * the scheduler (one pass over all enabled bots every `schedule_interval_minutes`, a release poll
+ * every `poll_interval_secs`). It shows a persistent notification with a Stop action and holds a
+ * partial wake lock while a task runs. Work runs on one thread, so bots never overlap.
+ */
+class BotService : Service() {
+    private lateinit var host: Host
+    private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "bot-manager-worker") }
+    private val ticker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "bot-manager-ticker") }
+    private var tick: ScheduledFuture<*>? = null
+    @Volatile private var pending = 0
+    @Volatile private var generation = 0
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        host = Host.get(this)
+        createChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startInForeground(host.status)
+        when (intent?.action) {
+            ACTION_STOP -> {
+                generation++
+                host.scheduleEnabled = false
+                host.cancel.set(true)
+                host.log("[service] stop requested")
+                tick?.cancel(false)
+                stopIfIdle()
+            }
+            ACTION_SCHEDULE_ON -> {
+                host.scheduleEnabled = true
+                host.log("[service] scheduler on")
+            }
+            ACTION_SCHEDULE_OFF -> {
+                host.scheduleEnabled = false
+                host.log("[service] scheduler off")
+                stopIfIdle()
+            }
+            ACTION_TASK -> intent.getStringExtra(EXTRA_TASK)?.let { enqueue(it, intent.getStringExtra(EXTRA_BOT), intent.getStringExtra(EXTRA_CHANNEL)) }
+            else -> {} // restart after process death or boot: just resume the scheduler
+        }
+        if (host.scheduleEnabled && tick == null) {
+            tick = ticker.scheduleWithFixedDelay({ schedulerTick() }, 2, 30, TimeUnit.SECONDS)
+        }
+        if (!host.scheduleEnabled && pending == 0 && intent?.action != ACTION_TASK) stopIfIdle()
+        return START_STICKY
+    }
+
+    private fun schedulerTick() {
+        if (!host.scheduleEnabled || pending > 0) return
+        val cfg = host.config()
+        val now = Util.nowMs()
+        if (now - host.lastPollTs >= cfg.pollIntervalSecs * 1000) {
+            host.lastPollTs = now
+            enqueue(TASK_SYNC, null, null)
+        }
+        if (now - host.lastPassTs >= cfg.scheduleIntervalMinutes * 60_000) {
+            host.lastPassTs = now
+            enqueue(TASK_RUN, null, null)
+        }
+    }
+
+    @Synchronized
+    private fun enqueue(task: String, bot: String?, channel: String?) {
+        pending++
+        val gen = generation
+        worker.execute {
+            try {
+                // Stop drops everything queued before it.
+                if (gen == generation) runTask(task, bot, channel)
+            } catch (e: Throwable) {
+                host.log("[service] $task failed: ${e.text}")
+            } finally {
+                synchronized(this) { pending-- }
+                host.setBusy(false, if (host.scheduleEnabled) "Scheduler on, idle" else "Idle")
+                updateNotification(host.status)
+                stopIfIdle()
+            }
+        }
+    }
+
+    private fun runTask(task: String, bot: String?, channel: String?) {
+        val cfg = host.config()
+        val mgr = host.manager(cfg)
+        acquireWakeLock(cfg.maxRunSecs * 1000 + 30 * 60_000)
+        try {
+            when (task) {
+                TASK_SYNC -> {
+                    status("Syncing releases")
+                    mgr.sync(bot)
+                    if (cfg.fixLoop.enabled) mgr.reportTriage(false)
+                }
+                TASK_RUN -> {
+                    host.cancel.set(false)
+                    status(if (bot != null) "Running $bot" else "Running all bots")
+                    val records = mgr.runOnce(bot, host.cancel) { live ->
+                        if (live.event != null) {
+                            status("${live.bot}: ${live.event["event"]}" + (live.event["level"]?.let { " $it" } ?: ""))
+                        }
+                        host.log("[${live.bot}] ${live.line.take(400)}")
+                    }
+                    if (bot == null) host.lastPassTs = Util.nowMs()
+                    host.log("[pass] ${records.size} run(s): " + records.joinToString { "${it.bot}=${it.outcome}" })
+                }
+                TASK_REPORT -> {
+                    status("Reporting triage")
+                    mgr.reportTriage(false)
+                }
+                TASK_DRY_RUN -> {
+                    status("Triage dry run")
+                    mgr.reportTriage(true)
+                }
+                TASK_ROLLBACK -> {
+                    val b = bot ?: return
+                    val ch = Channel.parse(channel ?: "") ?: cfg.bot(b)?.channel ?: Channel.STABLE
+                    runCatching { mgr.store.rollback(b, ch) }
+                        .onSuccess { (from, to) -> host.log("[rollback] $b (${ch.id}): $from -> $to") }
+                        .onFailure { host.log("[rollback] $b: ${it.text}") }
+                }
+                TASK_UNQUARANTINE -> {
+                    val b = bot ?: return
+                    val ch = Channel.parse(channel ?: "") ?: cfg.bot(b)?.channel ?: Channel.STABLE
+                    val removed = mgr.store.unquarantine(b, ch, null)
+                    host.log("[unquarantine] $b (${ch.id}): " + if (removed.isEmpty()) "nothing quarantined" else "cleared ${removed.joinToString()}")
+                }
+                TASK_PROBE -> {
+                    status("Checking root and Shizuku")
+                    val b = com.botframework.manager.backend.AndroidBackends(host::recordRootProbe)
+                        .resolve(cfg.backend, cfg.suPath)
+                    host.log("[backend] using: ${b?.files?.label ?: "none"}")
+                }
+            }
+        } finally {
+            releaseWakeLock()
+        }
+    }
+
+    private fun status(s: String) {
+        host.setBusy(true, s)
+        updateNotification(s)
+    }
+
+    private fun stopIfIdle() {
+        if (!host.scheduleEnabled && pending == 0) {
+            tick?.cancel(false)
+            tick = null
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    private fun acquireWakeLock(timeoutMs: Long) {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BotManager:run").apply {
+            setReferenceCounted(false)
+            acquire(timeoutMs)
+        }
+    }
+
+    private fun releaseWakeLock() {
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
+    }
+
+    override fun onDestroy() {
+        host.cancel.set(true)
+        tick?.cancel(false)
+        ticker.shutdownNow()
+        worker.shutdown()
+        releaseWakeLock()
+        super.onDestroy()
+    }
+
+    private fun createChannel() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel(CHANNEL, getString(R.string.channel_name), NotificationManager.IMPORTANCE_LOW))
+    }
+
+    private fun notification(text: String): Notification {
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val stop = PendingIntent.getService(
+            this, 1, Intent(this, BotService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(text)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(open)
+            .addAction(0, getString(R.string.stop), stop)
+            .build()
+    }
+
+    private fun startInForeground(text: String) {
+        val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(text), type)
+    }
+
+    private fun updateNotification(text: String) {
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(text))
+    }
+
+    companion object {
+        private const val CHANNEL = "runner"
+        private const val NOTIFICATION_ID = 1
+        const val ACTION_TASK = "com.botframework.manager.TASK"
+        const val ACTION_STOP = "com.botframework.manager.STOP"
+        const val ACTION_SCHEDULE_ON = "com.botframework.manager.SCHEDULE_ON"
+        const val ACTION_SCHEDULE_OFF = "com.botframework.manager.SCHEDULE_OFF"
+        const val EXTRA_TASK = "task"
+        const val EXTRA_BOT = "bot"
+        const val EXTRA_CHANNEL = "channel"
+        const val TASK_SYNC = "sync"
+        const val TASK_RUN = "run"
+        const val TASK_REPORT = "report"
+        const val TASK_DRY_RUN = "dry_run"
+        const val TASK_ROLLBACK = "rollback"
+        const val TASK_UNQUARANTINE = "unquarantine"
+        const val TASK_PROBE = "probe"
+
+        fun task(ctx: Context, task: String, bot: String? = null, channel: String? = null) {
+            ContextCompat.startForegroundService(
+                ctx,
+                Intent(ctx, BotService::class.java).setAction(ACTION_TASK)
+                    .putExtra(EXTRA_TASK, task).putExtra(EXTRA_BOT, bot).putExtra(EXTRA_CHANNEL, channel),
+            )
+        }
+
+        fun action(ctx: Context, action: String) {
+            ContextCompat.startForegroundService(ctx, Intent(ctx, BotService::class.java).setAction(action))
+        }
+    }
+}

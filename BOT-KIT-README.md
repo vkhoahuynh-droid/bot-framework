@@ -46,6 +46,8 @@ Bots that run under the Windows or Android bot manager follow `protocols/bot-con
 
 The Windows manager lives in `managers/windows` (`bot-manager`, Rust). It installs bots from GitHub Releases, verifies them and keeps the previous version for rollback. It finds adb devices and their root, runs bots under a watchdog on several devices and on schedules, and collects `report.json` and `artifacts/unknown/`. See `managers/windows/README.md`. The kit installer does not copy it into bot repos.
 
+The Android manager lives in `managers/android` (Kotlin app `com.botframework.manager`). It runs bots on the phone itself: as root through `su` (including MuMu's `mu_bak`), or at shell uid through Shizuku. It uses the same release, verify and rollback store, the same health gate and the same fix-loop bundles and issues, all from a foreground service with a scheduler. Downloaded binaries are staged to `/data/local/tmp/bot-manager/` because of Android 10+ W^X; binaries bundled in the APK run from `jniLibs`. Build it with `gradlew assembleDebug`. See `managers/android/README.md`. The kit installer does not copy it either.
+
 The fix loop (`protocols/fix-loop.md`) closes the circle. When a run needs triage, the manager uploads a size-capped, token-scrubbed diagnostic bundle to a draft release and opens a `bot-failure` issue, deduplicated by fingerprint. A T3 Code scheduled task (`docs/fix-loop-prompt.txt`) diagnoses the issue, opens a fix PR and publishes a **beta** pre-release only; the user promotes to stable. On the device side, a health check gates every newly installed version and rolls back automatically, quarantining the bad version, after repeated failures.
 
 ## Notes

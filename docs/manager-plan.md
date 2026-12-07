@@ -1,6 +1,6 @@
 # Bot Manager plan
 
-Status: Phases 0–3 completed 2026-12-06; Phase 4 next. Decisions recorded 2026-12-06.
+Status: Phases 0–4 completed 2026-12-06 (all planned phases done). Decisions recorded 2026-12-06.
 
 ## Goal
 Managers run bots built with this framework. A Windows manager drives Android devices, rooted or not, over adb. An Android manager runs on the phone itself, rooted or not. Managers install and update bots from GitHub Releases, report failures to a T3 Code fix loop, and pick up fixed versions after they are promoted.
@@ -62,6 +62,30 @@ Run each phase in its own new session (T3 thread). That session reads this file 
    - Not yet verified live: the GitHub write path has been tested only against a local HTTP stub and an in-memory fake. The first live use needs a private diagnostics repo, a fine-grained token with the documented scopes, and one `report-triage` run. A hand-run of the fix-loop prompt must be reviewed before it is scheduled.
    - Carried into Phase 4: the Android manager reuses the bundle format, the issue schema, `reported.json` dedup and the health-gate rules. Fillwords still reports leaving the launcher as `ad_closed`, and the `unknown_screen` reason from the Phase 2 live run is now a fix-loop candidate.
 4. **Android manager (Kotlin plus bundled Rust binaries).** Rooted devices first: run the bot through `su`, which enables the injector, memory oracle and config watch. Then non-root through Shizuku.
+   **Status: completed 2026-12-06.**
+   - Code: `managers/android` (`com.botframework.manager` 0.1.0). Gradle 8.10.2 wrapper, AGP 8.7.3, Kotlin 2.0.21, minSdk 26, targetSdk 35. A pure-Kotlin `core` holds 53 JVM unit tests; `backend`, `shizuku` and `app` are the Android layers. See `managers/android/README.md`.
+   - Backends:
+     - Root probes the configured su, then `su`, `/system/xbin/mu_bak`, `/system/xbin/su` and `/sbin/su` (`id -u` = 0). The bot starts once through a launch script and runs as uid 0, so there is no nested su per command.
+     - Shizuku uses `ShizukuProvider`, a permission request and a `UserService` that spawns at shell uid. It skips `root: required` bots.
+     - Both apply the versionCode gate, with `--allow-untested-version`.
+     - `--shell` is chosen from the manifest's `shells`, preferring `direct`.
+   - W^X: release binaries are verified, then staged to `/data/local/tmp/bot-manager/<bot>/<version>/` (0755) and re-hashed on the device before every run. Bundled `jniLibs/arm64-v8a/libbot_<name>.so` runs from `nativeLibraryDir`.
+   - Parity with Windows:
+     - Releases: the channel comes from `prerelease`, and the token is never sent on redirects.
+     - Store: the `state.json` format, health gate, auto-rollback and quarantine.
+     - Runs: JSONL events with the wall and stall watchdog; collection of `report.json`, `unknown/` and `last_*.png`; `history.jsonl` triage rules.
+     - Fix loop: the deterministic scrubbed bundle, the draft-release upload, and deduplicated `bot-failure` issues with schema 1 plus `"manager": "android"`. Fingerprints match Windows (the test vectors were computed independently in Python).
+   - App:
+     - `BotService` is a `specialUse` foreground service with a Stop action, a WakeLock and a scheduler.
+     - The UI has three tabs: Dashboard, Logs & Runs, and Settings.
+     - The token is kept with Keystore AES-GCM.
+   - Live check: the debug APK installed and launched on MuMu `127.0.0.1:16480` (API 32). The Dashboard probe reached the in-emulator SuperUser prompt, which was denied, and the badge showed "not available". All three tabs rendered with no crash.
+   - Not yet verified live:
+     - A bot run through root or Shizuku on a device.
+     - The Shizuku `UserService`.
+     - Exec of a bundled bot from `nativeLibraryDir`.
+     - The GitHub write path.
+   - Follow-up: Fillwords' `shells` should add `"direct"`, so root runs avoid `--shell su`.
 
 ## Risks
 - Unattended play on real accounts can break a game's terms of service and get accounts banned. Human-like timing reduces this risk but does not remove it.

@@ -1,0 +1,147 @@
+# Android bot manager
+
+`Bot Manager` (`com.botframework.manager`) runs framework bots on the phone itself. It is the on-device counterpart of `managers/windows` and keeps the same contracts:
+- Installs bots from GitHub Releases. Files are verified (SHA-256 and size) before a version goes live, the switch is atomic, and the previous version is kept for rollback.
+- Runs bots as root through `su`, or at shell uid through Shizuku, under a wall-time and stall watchdog, from a foreground service with a scheduler.
+- Collects `report.json`, `unknown/` and `last_*.png` failure screens.
+- Feeds the fix loop: it builds token-scrubbed diagnostic bundles, uploads them to a draft release, opens deduplicated `bot-failure` issues (metadata schema 1), and gates new versions with a health check that rolls back and quarantines automatically.
+
+It follows `protocols/bot-contract.md` (manifest schema 1, run protocol 1, platform `android-local`) and `protocols/fix-loop.md`. Phase 4 of `docs/manager-plan.md` built it.
+
+## Build and test
+
+```powershell
+cd managers\android
+$env:JAVA_HOME = "<JDK 17 or 21>"      # e.g. %LOCALAPPDATA%\BotFrameworkTools\jdk21
+$env:ANDROID_HOME = "C:\Android\Sdk"   # needs platforms;android-35 and build-tools
+.\gradlew.bat testDebugUnitTest        # JVM unit tests for the pure-Kotlin core
+.\gradlew.bat assembleDebug            # app\build\outputs\apk\debug\app-debug.apk
+adb install -r app\build\outputs\apk\debug\app-debug.apk
+```
+
+Toolchain: Gradle 8.10.2 (wrapper), Android Gradle Plugin 8.7.3, Kotlin 2.0.21, compileSdk and targetSdk 35, minSdk 26 (Android 8.0), Java 17 bytecode. The only dependencies are `androidx.core` and Shizuku (`dev.rikka.shizuku:api` and `provider` 13.1.5). The JSON codec and the zip writer are built in.
+
+The core (`core/`) has no Android dependencies, so manifest checks, release selection, the store, the runner and watchdog, collection, bundles, triage and the backend command layer are all tested on the JVM. Fake processes, a fake device and an in-memory GitHub stand in for the real things, and a small local HTTP server checks the token and redirect rules.
+
+## Backends
+
+The manager picks a backend per run. `backend` in the config can force one.
+
+| Backend | How | Rights | Bots it can run |
+| --- | --- | --- | --- |
+| Root (`su`) | Tries `su_path`, then `su`, `/system/xbin/mu_bak` (MuMu), `/system/xbin/su` and `/sbin/su`. The first one where `id -u` prints `0` wins. Every manager command is `<su> -c <cmd>`. | uid 0 | All bots, including `root: required` (injector, memory oracle, config watch). |
+| Shizuku | `ShizukuProvider` in the manifest. The app asks for the Shizuku permission (Dashboard button), then binds a `UserService` (`IShellService`) that runs in Shizuku's shell process and spawns commands with pipes. | uid 2000 (shell) | Bots whose manifest does not say `root: required`. |
+
+The order is root first, then Shizuku (`backend: "auto"`).
+
+The bot is started once through the backend by a small launch script. The script `cd`s into the run dir, writes its pid, then `exec`s the bot. The bot then runs with the backend's rights and needs no nested `su` per device command. The manager chooses the bot's `--shell` from the `shells` list of its `android-local` build:
+
+| Backend | `direct` listed | Only `su` listed | Only `shizuku` listed |
+| --- | --- | --- | --- |
+| Root | `--shell direct` | `--shell su --su <probed su>` | `--shell shizuku --rish <shim>` |
+| Shizuku | `--shell direct` | refused | `--shell shizuku --rish <shim>` |
+
+The shim (`/data/local/tmp/bot-manager/bin/rish-shim`) is just `exec /system/bin/sh "$@"`, because the bot already runs with the right uid. **Bots should list `"direct"` in `shells`**, so they run commands in-process instead of through a shell per command.
+
+Gates, as on Windows:
+- A `root: required` bot is skipped without root.
+- The game's `versionCode` must be in the manifest's `versionCodes` unless `allow_untested_version` is on. With it on, the manager passes `--allow-untested-version`.
+
+Stop kills the bot's whole process tree, children first. The tree comes from `ps -A -o PID,PPID`, starting at the launch script's pid.
+
+## Android 10+ W^X and where binaries run
+
+Apps cannot execute files they wrote into their own data dir (W^X, Android 10+). The manager therefore runs bot binaries in one of two ways:
+- **Downloaded releases** (`source: "release"`). The `android-local` executable and its asset files are verified in the app's store. They are then staged to `/data/local/tmp/bot-manager/<bot>/<version>/` through the backend. Each file is written with `cat > tmp`, `chmod 0755`, `mv`. Before every run, the device copy is re-checked with `sha256sum` and rewritten if it differs. Under root the tree is then `chown`ed to shell (2000) so a Shizuku run can use it too. Shell and root may execute there.
+- **Bundled in the APK** (`source: "bundled"`). Put the executable at `app/src/main/jniLibs/arm64-v8a/libbot_<name>.so`, with its `bot.json` and asset files under `app/src/main/assets/bundled/<name>/`. Packaging uses `useLegacyPackaging`, so the `.so` is extracted to `nativeLibraryDir`, where exec is allowed. The executable and assets are still checked against the bundled `bot.json`. Root runs it straight from `nativeLibraryDir`; Shizuku gets a staged copy. Bundled bots have no channel, sync or health gate. Both paths are gitignored, so bundling is a local build choice.
+
+Per run, the remote run dir `/data/local/tmp/bot-manager/runs/<bot>/<run_id>/` is passed as `--artifacts`. The bot's stdout and stderr stream straight into local files. Afterwards the manager pulls `report.json`, `unknown/` and `last_*.png` back with safe-name checks and removes the remote dir. `persistent_data_dir` points at `/data/local/tmp/bot-manager/persistent/<bot>/local/`, which survives runs and version changes.
+
+## Configure
+
+The Settings tab holds:
+- the GitHub token (masked; stored encrypted);
+- the bot list (`owner/repo [stable|beta] [bundled]`, one per line);
+- the fix-loop switch and its diagnostics repo;
+- the su path, the backend, allow-untested-version, max levels and the schedule interval;
+- an **Advanced** editor for the whole `config.json`.
+
+Saving validates first. Unknown keys are refused, so typos fail loudly.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `bots[]` | empty | `name` (`[a-z0-9-]+`), `repo` (`owner/repo`), `channel` (`stable` or `beta`), `enabled`, `source` (`release` or `bundled`), `max_levels`, `input_mode`, `max_run_secs`, `stall_timeout_secs`, `persistent_data_dir`, `extra_args`. |
+| `api_base` | `https://api.github.com` | GitHub API base. |
+| `backend` | `auto` | `auto` (root, then Shizuku), `root` or `shizuku`. |
+| `su_path` | none | su binary tried first, e.g. `/system/xbin/mu_bak` on MuMu. |
+| `allow_untested_version` | `false` | Run on a game versionCode the manifest does not list (passes `--allow-untested-version`). |
+| `max_levels` | none | Default `--max-levels` for bots that set none. |
+| `max_run_secs` | `14400` | Wall-clock limit per run. |
+| `stall_timeout_secs` | `600` | Limit without a progress event (`started`, `level_done`, `ad_closed`, `unknown_recorded`). |
+| `schedule_interval_minutes` | `180` | When the scheduler is on: one pass over all enabled bots at most this often. |
+| `poll_interval_secs` | `900` | How often the scheduler checks for new releases (minimum 60). |
+| `fix_loop` | off | Same keys and defaults as Windows: `enabled`, `diagnostics_repo`, `draft_release_tag`, `issue_labels`, `dedup_window_secs`, `max_bundle_bytes`. |
+| `health_check` | on | Same keys and defaults as Windows: `enabled`, `min_success_runs`, `max_failures_before_rollback`, `rollback_on_outcomes`. |
+
+Example for Fillwords on a rooted MuMu instance:
+
+```json
+{
+  "bots": [
+    {
+      "name": "fillwords",
+      "repo": "vkhoahuynh-droid/fillwords",
+      "channel": "beta",
+      "persistent_data_dir": "--level-pack-dir",
+      "max_levels": 5
+    }
+  ],
+  "backend": "auto",
+  "su_path": "/system/xbin/mu_bak",
+  "schedule_interval_minutes": 180,
+  "fix_loop": { "enabled": false, "diagnostics_repo": "owner/bot-diagnostics" }
+}
+```
+
+## Using the app
+
+- **Dashboard.** Shows the root and Shizuku badges with the **Check root & Shizuku** probe button. When Shizuku is running but not yet allowed, it also shows **Grant Shizuku permission**. Below that is the runner card: status, **Sync all**, **Run all now**, **Stop** and **Scheduler on/off**, plus the pending-triage count with **Report now** (needs the fix loop on) and **Dry run**. Each bot gets a card with its channel, current and previous version, health, quarantined versions, and the buttons **Sync**, **Run**, **Stop**, **Rollback** and **Unquarantine**.
+- **Logs & Runs.** Recent runs (outcome, version, levels, triage reason, issue link) and the live log. Log lines are scrubbed of the token before they are kept.
+- **Settings.** See above.
+
+All work runs in `BotService`, a foreground service (type `specialUse`) on one worker thread. It shows a notification with a **Stop** action and holds a partial WakeLock while it works. With the scheduler on, it ticks every 30 s: it polls for releases every `poll_interval_secs` and runs a pass over the enabled bots every `schedule_interval_minutes`. A boot receiver restarts the scheduler if it was on.
+
+Permissions: `INTERNET`, `FOREGROUND_SERVICE` and `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS` (asked on Android 13+), `WAKE_LOCK`, `RECEIVE_BOOT_COMPLETED`, and `QUERY_ALL_PACKAGES` (to read the game's versionCode).
+
+## Data layout
+
+App-private (`/data/data/com.botframework.manager/files/data/`). The formats are the same as the Windows manager's, so `state.json`, `history.jsonl` and `reported.json` load on either side:
+
+```text
+store/<bot>/state.json                     current/previous per channel, health, quarantine
+store/<bot>/versions/<version>/{bot.json, <exe>, <assets>}
+runs/<bot>/local/<run_id>/{events.jsonl, stderr.log, report.json, unknown/..., last_*.png}   (last 30 kept)
+collected/history.jsonl, known_unknown_reasons.json, reported.json, unknowns/<bot>/<run_id>/
+```
+
+On the device, shared with shell: `/data/local/tmp/bot-manager/{<bot>/<version>/, runs/, persistent/<bot>/local/, bin/rish-shim}`.
+
+Issue metadata has the same schema 1 fields as Windows, plus `"manager": "android"`. `device` is the phone's manufacturer and model.
+
+## Security
+
+- The token is stored with AES-GCM under an Android Keystore key and is never written to `config.json`. App backup is disabled (`allowBackup=false`). The token is scrubbed from the live log, bundles and issue text.
+- The token is sent only to `api_base` and its upload host. Redirects are followed by hand, and the redirect to release storage gets no token.
+- Manifest file names with `/`, `\`, `..`, `:` or control characters are rejected before anything is downloaded. Downloads are capped at the manifest size and hashed before they are staged. A tampered file stops the sync, and the current version stays active.
+- Pulled artifacts must have safe names, and their size is capped.
+- Everything under `/data/local/tmp/bot-manager/` is readable by shell. That is why the device copy is re-hashed before every run.
+- Token scopes are in `protocols/fix-loop.md`: bot repos need Contents read and Issues write; only the diagnostics repo needs Contents write.
+
+## Not verified live yet
+
+- A full bot run through root or Shizuku on a device.
+- The Shizuku `UserService` path.
+- Exec of a bundled bot from `nativeLibraryDir`.
+- The GitHub write path, which has only been tested against stubs.
+
+The debug APK has been installed and launched on MuMu (Android 12, API 32). There, the Dashboard probe, the in-emulator SuperUser prompt and the three tabs worked.
