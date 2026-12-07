@@ -1,0 +1,4 @@
+# Build output, local manager state, and the local config (copy it from manager.example.json).
+/target/
+/data/
+/manager.json

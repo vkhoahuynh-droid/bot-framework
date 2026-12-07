@@ -1,0 +1,19 @@
+[package]
+name = "bot-manager"
+version = "0.1.0"
+edition = "2021"
+description = "Windows bot manager: installs bots from GitHub Releases, runs them on adb devices under a watchdog, collects reports"
+publish = false
+
+[[bin]]
+name = "bot-manager"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+ctrlc = "3"
+native-tls = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = { version = "2", default-features = false, features = ["native-tls"] }

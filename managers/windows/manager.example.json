@@ -1,0 +1,35 @@
+{
+  "adb_path": "C:\\Program Files\\Netease\\MuMuPlayerGlobal-12.0\\shell\\adb.exe",
+  "data_dir": "data",
+  "github_token_env": "BOT_MANAGER_GITHUB_TOKEN",
+  "poll_interval_secs": 900,
+  "max_parallel_devices": 4,
+  "bots": [
+    {
+      "name": "fillwords",
+      "repo": "vkhoahuynh-droid/fillwords",
+      "channel": "stable",
+      "persistent_data_dir": "--level-pack-dir",
+      "extra_args": [],
+      "max_levels": 25,
+      "input_mode": "auto",
+      "max_run_secs": 7200,
+      "stall_timeout_secs": 600,
+      "schedule": {
+        "every_minutes": 180,
+        "windows": ["08:00-12:00", "18:00-23:30"]
+      }
+    }
+  ],
+  "devices": [
+    {
+      "serial": "127.0.0.1:16480",
+      "auto_connect": true,
+      "su": "/system/xbin/mu_bak",
+      "channel_override": "beta",
+      "allow_untested_version": false,
+      "enabled": true,
+      "bots": ["fillwords"]
+    }
+  ]
+}

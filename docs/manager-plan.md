@@ -1,6 +1,6 @@
 # Bot Manager plan
 
-Status: Phase 0 and Phase 1 completed 2026-12-06; Phase 2 next. Decisions recorded 2026-12-06.
+Status: Phases 0–2 completed 2026-12-06; Phase 3 next. Decisions recorded 2026-12-06.
 
 ## Goal
 Managers run bots built with this framework. A Windows manager drives Android devices, rooted or not, over adb. An Android manager runs on the phone itself, rooted or not. Managers install and update bots from GitHub Releases, report failures to a T3 Code fix loop, and pick up fixed versions after they are promoted.
@@ -39,6 +39,17 @@ Run each phase in its own new session (T3 thread). That session reads this file 
    - Live verification: CI run `47734655994` and Release run `47734656194` both passed on first try. Beta pre-release `v0.2.0-beta.1` published with all 5 assets (`windows-x86_64.exe`, `android-aarch64`, `fillwords-inject-0.2.0-beta.1.jar`, `bot.json`, `SHA256SUMS.txt`) and verified end-to-end with `release_manifest.py validate --dist`.
    - Carried into Phase 2: managers must use `isPrerelease` (not the version string) to distinguish beta vs stable channels, and pass a persistent `--level-pack-dir`. Live device run of 0.2.0-beta.1 still pending.
 2. **Windows manager MVP (Rust).** Finds devices and detects root. Downloads and verifies releases, switches versions atomically and keeps the previous one for rollback. Runs bots under a watchdog, several devices in parallel and on schedules, and collects reports and `artifacts/unknown/`.
+   **Status: completed 2026-12-06.**
+   - Code: `managers/windows` (`bot-manager` 0.1.0), with modules `config`, `devices`, `release`, `manifest`, `store`, `runner`, `scheduler`, `collect` and `manager`, and 46 tests. See `managers/windows/README.md`.
+   - Releases: the channel comes from GitHub's `prerelease` flag. The token is sent only to the API host; the redirect to storage gets no token.
+   - Install: SHA-256 and size are verified in staging before an atomic rename and an atomic `state.json` swap. `current` and `previous` are tracked per channel, with rollback.
+   - Running: watchdog for wall time and stalls, with process-tree kill; one bot per device and up to `max_parallel_devices` devices at once; `run-once` and a scheduled `daemon` with Ctrl-C cancellation.
+   - Evidence: `history.jsonl` records carry `needs_triage`.
+   - Live checks: `bot-manager sync` against `vkhoahuynh-droid/fillwords` (beta) installed and verified `v0.2.0-beta.1`. On MuMu `127.0.0.1:16480`, `devices` found root via `/system/xbin/mu_bak` and versionCode 300871. `run-once` with `max_levels` 1 ended `ok` in 40 s; the bot used the inject mode, the level-pack oracle and a persistent `--level-pack-dir`. This was also the first live device run of Fillwords 0.2.0.
+   - Carried into Phase 3:
+     - Upload bundles from `collected/unknowns/<bot>/<run_id>/` and open `bot-failure` issues for records with `needs_triage`.
+     - The live run flagged a new `unknown_screen` reason.
+     - Fillwords reports leaving the launcher (`org.fossify.home`) as `ad_closed`.
 3. **Fix loop.** On a failure or a new unknown reason, the manager uploads a bundle (to a draft release or a private diagnostics repo) and opens an issue. The T3 scheduled task diagnoses, fixes, opens a PR and builds a beta. A health check gates the new version, with automatic rollback.
 4. **Android manager (Kotlin plus bundled Rust binaries).** Rooted devices first: run the bot through `su`, which enables the injector, memory oracle and config watch. Then non-root through Shizuku.
 

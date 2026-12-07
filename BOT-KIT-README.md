@@ -44,6 +44,8 @@ Reusable, language-independent agent instructions and deterministic tooling for 
 ## Bot managers
 Bots that run under the Windows or Android bot manager follow `protocols/bot-contract.md`. Each release ships a `bot.json` manifest with the game package and supported `versionCode`s, the platforms (`windows-adb`, `android-local`; iOS is unsupported), the root requirement, one file per platform with SHA-256 checksums, companion assets such as the injector jar, and `minManagerVersion`. At run time a bot takes the standard CLI flags, writes JSON-line events to stdout and human logs to stderr, exits with a fixed code, and writes `report.json`. The Rust template implements all of this. See its README.
 
+The Windows manager lives in `managers/windows` (`bot-manager`, Rust). It installs bots from GitHub Releases, verifies them and keeps the previous version for rollback. It finds adb devices and their root, runs bots under a watchdog on several devices and on schedules, and collects `report.json` and `artifacts/unknown/`. See `managers/windows/README.md`. The kit installer does not copy it into bot repos.
+
 ## Notes
 - **Optional external tools:** REA CLI (`protocols/android-rea.md`) and RTK (`protocols/rtk.md`) are not bundled; install them separately only if needed. Never register REA MCP.
 - **Upgrading an existing workspace:** `install_kit.py` preserves populated `context/` files, checkpoints, game data, and bot code—review `.codex/config.toml` and `.claude/settings.json` if you have custom overrides.
