@@ -1,6 +1,6 @@
 # Bot Manager plan
 
-Status: Phases 0–2 completed 2026-12-06; Phase 3 next. Decisions recorded 2026-12-06.
+Status: Phases 0–3 completed 2026-12-06; Phase 4 next. Decisions recorded 2026-12-06.
 
 ## Goal
 Managers run bots built with this framework. A Windows manager drives Android devices, rooted or not, over adb. An Android manager runs on the phone itself, rooted or not. Managers install and update bots from GitHub Releases, report failures to a T3 Code fix loop, and pick up fixed versions after they are promoted.
@@ -51,6 +51,16 @@ Run each phase in its own new session (T3 thread). That session reads this file 
      - The live run flagged a new `unknown_screen` reason.
      - Fillwords reports leaving the launcher (`org.fossify.home`) as `ad_closed`.
 3. **Fix loop.** On a failure or a new unknown reason, the manager uploads a bundle (to a draft release or a private diagnostics repo) and opens an issue. The T3 scheduled task diagnoses, fixes, opens a PR and builds a beta. A health check gates the new version, with automatic rollback.
+   **Status: completed 2026-12-06.**
+   - Protocol: `protocols/fix-loop.md` covers the architecture, token scopes, issue metadata schema 1, dedup, the label lifecycle (`bot-failure`, `fix-in-progress`, `beta-published`, `needs-human`), untrusted-input rules and the beta-only deployment gate. The ready-to-paste scheduled-task prompt is `docs/fix-loop-prompt.txt`. No live task is scheduled yet.
+   - Manager (`managers/windows`, 68 tests):
+     - New `bundle` module: a deterministic stored zip, size-capped and token-scrubbed, with no new dependency.
+     - New `triage` module: fingerprint dedup through `collected/reported.json` and open-issue markers, a draft-release upload, labels, and a `bot-failure` issue with a metadata JSON block.
+     - GitHub write calls in `release`. The token goes only to the API host and the upload host.
+     - Health gate in `store`: `pending` or `healthy` per channel, auto-rollback and quarantine. `device` and `cancelled` outcomes are neutral.
+     - New commands `report-triage [--dry-run]` and `unquarantine`. `status` shows health and quarantine. Reporting is wired into `run-once` and `daemon`. Config gets `fix_loop` (off by default) and `health_check` (on).
+   - Not yet verified live: the GitHub write path has been tested only against a local HTTP stub and an in-memory fake. The first live use needs a private diagnostics repo, a fine-grained token with the documented scopes, and one `report-triage` run. A hand-run of the fix-loop prompt must be reviewed before it is scheduled.
+   - Carried into Phase 4: the Android manager reuses the bundle format, the issue schema, `reported.json` dedup and the health-gate rules. Fillwords still reports leaving the launcher as `ad_closed`, and the `unknown_screen` reason from the Phase 2 live run is now a fix-loop candidate.
 4. **Android manager (Kotlin plus bundled Rust binaries).** Rooted devices first: run the bot through `su`, which enables the injector, memory oracle and config watch. Then non-root through Shizuku.
 
 ## Risks

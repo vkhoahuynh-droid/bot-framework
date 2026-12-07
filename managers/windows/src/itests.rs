@@ -31,28 +31,54 @@ ping -n 120 127.0.0.1 >nul\r\n\
 exit /b 0\r\n";
 
 fn publish_script(src: &FakeSource, script: &str) {
-    let exe = "fakebot-1.0.0-windows-x86_64.cmd";
+    publish_version(src, "1.0.0", "2026-12-06T00:00:00Z", script);
+}
+
+fn publish_version(src: &FakeSource, version: &str, published: &str, script: &str) {
+    let exe = format!("fakebot-{version}-windows-x86_64.cmd");
+    let jar_name = format!("fakebot-inject-{version}.jar");
     let jar = b"jar".to_vec();
     let manifest = serde_json::json!({
-        "schema": 1, "name": "fakebot", "version": "1.0.0", "protocol": 1,
+        "schema": 1, "name": "fakebot", "version": version, "protocol": 1,
         "minManagerVersion": "0.1.0", "package": "com.example.game", "versionCodes": [300871],
         "root": "optional",
         "platforms": {"windows-adb": {"file": exe, "sha256": sha256_hex(script.as_bytes()),
                                        "size": script.len(), "arch": "x86_64"}},
-        "assets": [{"name": "injector", "file": "fakebot-inject-1.0.0.jar", "sha256": sha256_hex(&jar),
+        "assets": [{"name": "injector", "file": jar_name, "sha256": sha256_hex(&jar),
                     "size": jar.len(), "platforms": ["windows-adb"], "arg": "--injector-jar"}]
     });
     src.add(
-        "v1.0.0",
+        &format!("v{version}"),
         false,
-        "2026-12-06T00:00:00Z",
+        published,
         &[
             ("bot.json", serde_json::to_vec(&manifest).expect("json")),
-            (exe, script.as_bytes().to_vec()),
-            ("fakebot-inject-1.0.0.jar", jar),
+            (&exe, script.as_bytes().to_vec()),
+            (&jar_name, jar),
         ],
     );
 }
+
+const OK_BOT: &str = "@echo off\r\n\
+echo {\"event\":\"started\",\"ts\":1,\"seq\":0}\r\n\
+echo {\"event\":\"level_done\",\"ts\":2,\"seq\":1,\"level\":1,\"label\":\"1\",\"duration_ms\":1}\r\n\
+echo {\"event\":\"finished\",\"ts\":3,\"seq\":2,\"exit_code\":0,\"outcome\":\"ok\",\"levels\":1,\"duration_ms\":1,\"report\":null}\r\n\
+exit /b 0\r\n";
+
+const ERROR_BOT: &str = "@echo off\r\n\
+echo [bot] crashing 1>&2\r\n\
+echo {\"event\":\"started\",\"ts\":1,\"seq\":0}\r\n\
+echo {\"event\":\"error\",\"ts\":2,\"seq\":1,\"code\":\"panic\",\"message\":\"boom\",\"fatal\":true}\r\n\
+echo {\"event\":\"finished\",\"ts\":3,\"seq\":2,\"exit_code\":1,\"outcome\":\"error\",\"levels\":0,\"duration_ms\":1,\"report\":null}\r\n\
+exit /b 1\r\n";
+
+const DEVICE_BOT: &str = "@echo off\r\n\
+echo {\"event\":\"error\",\"ts\":1,\"seq\":0,\"code\":\"device\",\"message\":\"offline\",\"fatal\":true}\r\n\
+echo {\"event\":\"finished\",\"ts\":2,\"seq\":1,\"exit_code\":3,\"outcome\":\"device\",\"levels\":0,\"duration_ms\":1,\"report\":null}\r\n\
+exit /b 3\r\n";
+
+/// Exits 0 without a single event: a protocol violation.
+const SILENT_BOT: &str = "@echo off\r\nexit /b 0\r\n";
 
 fn two_device_adb() -> FakeAdb {
     FakeAdb::new(&[
@@ -192,4 +218,137 @@ fn daemon_runs_in_parallel_and_cancels_on_stop() {
         assert_eq!(r.outcome, "cancelled", "{r:?}");
         assert!(!r.needs_triage);
     }
+}
+
+/// One run of `fakebot` on R58M; returns its record.
+fn run_on_r58m(m: &Manager) -> crate::collect::RunRecord {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let results = run_once(m, Some("fakebot"), Some("R58M"), &cancel).expect("run once");
+    match results.into_iter().next() {
+        Some(PassResult::Ran(rec)) => *rec,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn stable(m: &Manager) -> crate::store::ChannelState {
+    m.store.load_state("fakebot").channels["stable"].clone()
+}
+
+#[test]
+fn health_gate_rolls_back_bad_versions_and_reports_them() {
+    use crate::config::Config;
+    use crate::release::fake::FakeGitHub;
+    use crate::store::Health;
+    use crate::triage::tests::Shared;
+    use crate::triage::{report_pending, Action};
+
+    let t = TempDir::new("itest-health");
+    let src = Arc::new(FakeSource::default());
+    let gh = Arc::new(FakeGitHub::new());
+    let mut cfg = Config::parse(
+        r#"{"bots":[{"name":"fakebot","repo":"o/fakebot","stall_timeout_secs":30}],
+            "fix_loop":{"enabled":true}}"#,
+    )
+    .expect("cfg");
+    cfg.data_dir = Some(t.path().join("data"));
+    let m = Manager::new(cfg, Box::new(two_device_adb()), Box::new(src.clone()))
+        .with_github(Box::new(Shared(gh.clone())), vec![]);
+
+    // 1.0.0 is good: one clean run makes it healthy.
+    publish_version(&src, "1.0.0", "2026-12-01T00:00:00Z", OK_BOT);
+    assert!(m.sync(None));
+    assert!(matches!(stable(&m).health, Health::Pending { .. }));
+    assert_eq!(run_on_r58m(&m).outcome, "ok");
+    assert_eq!(stable(&m).health, Health::Healthy);
+
+    // 1.1.0 crashes: the second failure in a row rolls back to 1.0.0.
+    publish_version(&src, "1.1.0", "2026-12-02T00:00:00Z", ERROR_BOT);
+    assert!(m.sync(None));
+    assert_eq!(stable(&m).current.as_deref(), Some("1.1.0"));
+    let first = run_on_r58m(&m);
+    assert_eq!(first.outcome, "error");
+    assert!(!first.auto_rolled_back);
+    assert_eq!(stable(&m).current.as_deref(), Some("1.1.0"));
+    let second = run_on_r58m(&m);
+    assert!(second.auto_rolled_back, "{second:?}");
+    assert_eq!(second.rolled_back_from.as_deref(), Some("1.1.0"));
+    assert_eq!(second.rolled_back_to.as_deref(), Some("1.0.0"));
+    assert!(second.needs_triage);
+    assert!(second
+        .triage_reasons
+        .iter()
+        .any(|r| r == "auto-rolled back 1.1.0 -> 1.0.0"));
+    assert!(second.collected_files.contains(&"stderr.log".to_string()));
+    let ch = stable(&m);
+    assert_eq!(ch.current.as_deref(), Some("1.0.0"));
+    assert_eq!(ch.health, Health::Healthy);
+    assert_eq!(ch.quarantined[0].version, "1.1.0");
+    // The history line carries the rollback too.
+    let last = m.collector.history(1).pop().expect("history");
+    assert!(last.auto_rolled_back);
+
+    // sync keeps the quarantined release out; the next run uses 1.0.0 again.
+    assert!(m.sync(None));
+    assert_eq!(stable(&m).current.as_deref(), Some("1.0.0"));
+    assert_eq!(run_on_r58m(&m).version, "1.0.0");
+
+    // The fix loop: one issue for the failure, the rollback announced as a comment.
+    let out = report_pending(&m, false).expect("report");
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert!(
+        matches!(out[0].action, Action::Opened { issue: 1, .. }),
+        "{out:?}"
+    );
+    assert_eq!(out[1].action, Action::Commented { issue: 1 });
+    assert_eq!(gh.issue_count(), 1);
+    let comments = gh.comments.lock().expect("lock").clone();
+    assert!(comments[0].2.contains("Auto-rollback"));
+
+    // 1.2.0 hits a device error three times: transient, never a rollback.
+    publish_version(&src, "1.2.0", "2026-12-03T00:00:00Z", DEVICE_BOT);
+    assert!(m.sync(None));
+    assert!(
+        stable(&m).quarantined.is_empty(),
+        "older entries are dropped"
+    );
+    for _ in 0..3 {
+        let r = run_on_r58m(&m);
+        assert_eq!(r.outcome, "device");
+        assert!(!r.auto_rolled_back);
+    }
+    let ch = stable(&m);
+    assert_eq!(ch.current.as_deref(), Some("1.2.0"));
+    assert!(
+        matches!(
+            ch.health,
+            Health::Pending {
+                consecutive_ok: 0,
+                consecutive_fail: 0,
+                ..
+            }
+        ),
+        "{:?}",
+        ch.health
+    );
+
+    // 1.3.0 breaks the protocol (exit 0, no events): rolled back like a crash.
+    publish_version(&src, "1.3.0", "2026-12-04T00:00:00Z", SILENT_BOT);
+    assert!(m.sync(None));
+    let a = run_on_r58m(&m);
+    assert_eq!(a.outcome, "ok");
+    assert!(!a.protocol_warnings.is_empty());
+    let b = run_on_r58m(&m);
+    assert!(b.auto_rolled_back, "{b:?}");
+    let ch = stable(&m);
+    assert_eq!(ch.current.as_deref(), Some("1.2.0"));
+    assert_eq!(ch.quarantined[0].version, "1.3.0");
+
+    // unquarantine lets sync install it again.
+    assert_eq!(
+        m.store
+            .unquarantine("fakebot", crate::config::Channel::Stable, Some("1.3.0")),
+        Ok(vec!["1.3.0".to_string()])
+    );
+    assert!(m.sync(None));
+    assert_eq!(stable(&m).current.as_deref(), Some("1.3.0"));
 }

@@ -31,5 +31,19 @@
       "enabled": true,
       "bots": ["fillwords"]
     }
-  ]
+  ],
+  "fix_loop": {
+    "enabled": false,
+    "diagnostics_repo": "vkhoahuynh-droid/bot-diagnostics",
+    "draft_release_tag": "diagnostics",
+    "issue_labels": ["bot-failure"],
+    "dedup_window_secs": 86400,
+    "max_bundle_bytes": 10485760
+  },
+  "health_check": {
+    "enabled": true,
+    "min_success_runs": 1,
+    "max_failures_before_rollback": 2,
+    "rollback_on_outcomes": ["error", "bad_args", "stuck", "timeout"]
+  }
 }

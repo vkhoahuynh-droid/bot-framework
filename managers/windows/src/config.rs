@@ -56,6 +56,91 @@ pub struct Config {
     pub bots: Vec<BotConfig>,
     #[serde(default)]
     pub devices: Vec<DeviceConfig>,
+    /// Phase 3: upload diagnostic bundles and open `bot-failure` issues (off by default).
+    #[serde(default)]
+    pub fix_loop: FixLoopConfig,
+    /// Phase 3: post-update health gate with automatic rollback (on by default).
+    #[serde(default)]
+    pub health_check: HealthCheckConfig,
+}
+
+/// Outcomes a run can end with (contract exit names plus the manager's own).
+pub const RUN_OUTCOMES: &[&str] = &[
+    "ok",
+    "error",
+    "bad_args",
+    "device",
+    "stuck",
+    "unsupported_game",
+    "root_required",
+    "timeout",
+    "cancelled",
+    "spawn_error",
+];
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct FixLoopConfig {
+    pub enabled: bool,
+    /// `owner/repo` that receives the bundles in a draft release. When unset, the bot's own
+    /// repo is used (that needs `contents: write` on the bot repo; see `protocols/fix-loop.md`).
+    pub diagnostics_repo: Option<String>,
+    pub draft_release_tag: String,
+    /// Labels for new issues. The first one is the queue label the fix loop polls.
+    pub issue_labels: Vec<String>,
+    /// No second issue (and at most one occurrence comment) per fingerprint within this window.
+    pub dedup_window_secs: u64,
+    pub max_bundle_bytes: u64,
+}
+
+impl Default for FixLoopConfig {
+    fn default() -> Self {
+        FixLoopConfig {
+            enabled: false,
+            diagnostics_repo: None,
+            draft_release_tag: "diagnostics".into(),
+            issue_labels: vec!["bot-failure".into()],
+            dedup_window_secs: 86_400,
+            max_bundle_bytes: 10 * 1024 * 1024,
+        }
+    }
+}
+
+impl FixLoopConfig {
+    /// The label that marks the fix-loop queue (`bot-failure` by default).
+    pub fn queue_label(&self) -> &str {
+        self.issue_labels
+            .first()
+            .map(String::as_str)
+            .unwrap_or("bot-failure")
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct HealthCheckConfig {
+    pub enabled: bool,
+    /// Clean runs a newly installed version needs before it counts as healthy.
+    pub min_success_runs: u32,
+    /// Consecutive failed runs that roll a new version back (when a previous one exists).
+    pub max_failures_before_rollback: u32,
+    /// Outcomes that count as a failure. `device` and `cancelled` are left out on purpose: an
+    /// unplugged phone or a Ctrl-C says nothing about the bot version.
+    pub rollback_on_outcomes: Vec<String>,
+}
+
+impl Default for HealthCheckConfig {
+    fn default() -> Self {
+        HealthCheckConfig {
+            enabled: true,
+            min_success_runs: 1,
+            max_failures_before_rollback: 2,
+            rollback_on_outcomes: ["error", "bad_args", "stuck", "timeout"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -298,10 +383,68 @@ impl Config {
                 }
             }
         }
+        self.fix_loop.validate(&mut errors);
+        self.health_check.validate(&mut errors);
         if errors.is_empty() {
             Ok(())
         } else {
             Err(errors.join("; "))
+        }
+    }
+}
+
+impl FixLoopConfig {
+    fn validate(&self, errors: &mut Vec<String>) {
+        if let Some(r) = &self.diagnostics_repo {
+            if !is_repo(r) {
+                errors.push("fix_loop.diagnostics_repo must be owner/repo".into());
+            }
+        }
+        let t = &self.draft_release_tag;
+        if t.is_empty()
+            || t.len() > 100
+            || t.starts_with(['.', '-'])
+            || !t
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            errors.push("fix_loop.draft_release_tag must match [A-Za-z0-9._-]+".into());
+        }
+        if self.issue_labels.is_empty() {
+            errors.push("fix_loop.issue_labels is empty".into());
+        }
+        for l in &self.issue_labels {
+            if l.trim().is_empty()
+                || l.trim() != l
+                || l.chars().count() > 50
+                || l.contains(',')
+                || l.chars().any(char::is_control)
+            {
+                errors.push(format!(
+                    "fix_loop.issue_labels: {l:?} must be 1-50 characters, no commas"
+                ));
+            }
+        }
+        if !(64 * 1024..=1 << 30).contains(&self.max_bundle_bytes) {
+            errors.push("fix_loop.max_bundle_bytes must be between 65536 and 1073741824".into());
+        }
+    }
+}
+
+impl HealthCheckConfig {
+    fn validate(&self, errors: &mut Vec<String>) {
+        if self.min_success_runs == 0 {
+            errors.push("health_check.min_success_runs must be at least 1".into());
+        }
+        if self.max_failures_before_rollback == 0 {
+            errors.push("health_check.max_failures_before_rollback must be at least 1".into());
+        }
+        for o in &self.rollback_on_outcomes {
+            if o == "ok" || !RUN_OUTCOMES.contains(&o.as_str()) {
+                errors.push(format!(
+                    "health_check.rollback_on_outcomes: {o:?} is not a failure outcome"
+                ));
+            }
         }
     }
 }
@@ -374,6 +517,12 @@ mod tests {
         assert_eq!(cfg.github_token_env, "BOT_MANAGER_GITHUB_TOKEN");
         assert!(cfg.device("127.0.0.1:16480").expect("mumu").auto_connect);
         assert!(!fw.schedule.parsed().expect("windows").is_empty());
+        assert!(
+            !cfg.fix_loop.enabled,
+            "the example ships with the fix loop off"
+        );
+        assert!(cfg.fix_loop.diagnostics_repo.is_some());
+        assert_eq!(cfg.health_check, HealthCheckConfig::default());
     }
 
     #[test]
@@ -388,6 +537,34 @@ mod tests {
         assert!(b.enabled);
         assert_eq!((b.max_run_secs, b.stall_timeout_secs), (14400, 600));
         assert_eq!(cfg.channels_for(b), vec![Channel::Stable]);
+        assert_eq!(cfg.fix_loop, FixLoopConfig::default());
+        assert!(!cfg.fix_loop.enabled);
+        assert_eq!(cfg.fix_loop.queue_label(), "bot-failure");
+        assert_eq!(cfg.fix_loop.draft_release_tag, "diagnostics");
+        assert_eq!(cfg.fix_loop.dedup_window_secs, 86_400);
+        assert_eq!(cfg.fix_loop.max_bundle_bytes, 10_485_760);
+        let h = &cfg.health_check;
+        assert!(h.enabled);
+        assert_eq!((h.min_success_runs, h.max_failures_before_rollback), (1, 2));
+        assert_eq!(
+            h.rollback_on_outcomes,
+            vec!["error", "bad_args", "stuck", "timeout"]
+        );
+    }
+
+    #[test]
+    fn fix_loop_and_health_check_parse_partially() {
+        let cfg = Config::parse(
+            r#"{"bots":[{"name":"a","repo":"o/a"}],
+                "fix_loop":{"enabled":true,"diagnostics_repo":"o/diag"},
+                "health_check":{"max_failures_before_rollback":3}}"#,
+        )
+        .expect("cfg");
+        assert!(cfg.fix_loop.enabled);
+        assert_eq!(cfg.fix_loop.diagnostics_repo.as_deref(), Some("o/diag"));
+        assert_eq!(cfg.fix_loop.issue_labels, vec!["bot-failure"]);
+        assert_eq!(cfg.health_check.max_failures_before_rollback, 3);
+        assert_eq!(cfg.health_check.min_success_runs, 1);
     }
 
     #[test]
@@ -461,6 +638,46 @@ mod tests {
             (
                 r#"{"bots":[{"name":"a","repo":"o/a"}],"typo":1}"#,
                 "unknown field",
+            ),
+            (
+                r#"{"bots":[{"name":"a","repo":"o/a"}],"fix_loop":{"diagnostics_repo":"x"}}"#,
+                "diagnostics_repo",
+            ),
+            (
+                r#"{"bots":[{"name":"a","repo":"o/a"}],"fix_loop":{"draft_release_tag":"a b"}}"#,
+                "draft_release_tag",
+            ),
+            (
+                r#"{"bots":[{"name":"a","repo":"o/a"}],"fix_loop":{"issue_labels":[]}}"#,
+                "issue_labels is empty",
+            ),
+            (
+                r#"{"bots":[{"name":"a","repo":"o/a"}],"fix_loop":{"issue_labels":["a,b"]}}"#,
+                "no commas",
+            ),
+            (
+                r#"{"bots":[{"name":"a","repo":"o/a"}],"fix_loop":{"max_bundle_bytes":10}}"#,
+                "max_bundle_bytes",
+            ),
+            (
+                r#"{"bots":[{"name":"a","repo":"o/a"}],"fix_loop":{"token":"x"}}"#,
+                "unknown field",
+            ),
+            (
+                r#"{"bots":[{"name":"a","repo":"o/a"}],"health_check":{"min_success_runs":0}}"#,
+                "min_success_runs",
+            ),
+            (
+                r#"{"bots":[{"name":"a","repo":"o/a"}],"health_check":{"max_failures_before_rollback":0}}"#,
+                "max_failures_before_rollback",
+            ),
+            (
+                r#"{"bots":[{"name":"a","repo":"o/a"}],"health_check":{"rollback_on_outcomes":["ok"]}}"#,
+                "not a failure outcome",
+            ),
+            (
+                r#"{"bots":[{"name":"a","repo":"o/a"}],"health_check":{"rollback_on_outcomes":["crash"]}}"#,
+                "not a failure outcome",
             ),
         ];
         for (text, expected) in cases {

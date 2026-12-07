@@ -5,8 +5,9 @@
 //! (written to `.tmp`, synced, renamed). Each channel keeps `current` and `previous`, and the
 //! previous version stays on disk for rollback.
 
-use crate::config::{BotConfig, Channel};
-use crate::manifest::{Manifest, MANIFEST_FILE};
+use crate::collect::RunRecord;
+use crate::config::{BotConfig, Channel, HealthCheckConfig};
+use crate::manifest::{Manifest, Version, MANIFEST_FILE};
 use crate::release::{select_release, ReleaseSource};
 use crate::util::{now_ms, sha256_file, sha256_hex, write_atomic};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 
@@ -32,6 +34,93 @@ pub struct ChannelState {
     #[serde(default)]
     pub tag: Option<String>,
     pub updated_ts: u64,
+    /// Health gate of `current`. A newly installed version starts `pending`.
+    #[serde(default)]
+    pub health: Health,
+    /// Versions that were rolled back automatically; `sync` does not install them again.
+    #[serde(default)]
+    pub quarantined: Vec<QuarantinedVersion>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Health {
+    #[default]
+    Healthy,
+    Pending {
+        consecutive_ok: u32,
+        consecutive_fail: u32,
+        installed_ts: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuarantinedVersion {
+    pub version: String,
+    pub reason: String,
+    pub ts: u64,
+}
+
+/// How one finished run counts toward the health gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Ok,
+    Fail(String),
+    /// Says nothing about the bot version (device unplugged, cancelled, game not supported...).
+    Neutral,
+}
+
+/// Classifies a run for the health gate.
+///
+/// - Protocol violations always fail (they are bot bugs), except on a spawn error.
+/// - `timeout` fails only when the run was unproductive (a stall, or the wall limit with no
+///   level done). A bot that played levels until `max_run_secs` is healthy.
+/// - Outcomes in `rollback_on_outcomes` fail, `ok` passes, everything else is neutral.
+pub fn verdict(cfg: &HealthCheckConfig, rec: &RunRecord) -> Verdict {
+    if !rec.protocol_warnings.is_empty() && rec.outcome != "spawn_error" {
+        return Verdict::Fail(format!(
+            "protocol violations: {}",
+            rec.protocol_warnings.join("; ")
+        ));
+    }
+    let listed = cfg.rollback_on_outcomes.contains(&rec.outcome);
+    if rec.outcome == "timeout" {
+        let productive = rec.timeout.as_deref() == Some("wall") && rec.levels_done > 0;
+        return match (productive, listed) {
+            (true, _) => Verdict::Ok,
+            (false, true) => Verdict::Fail(format!(
+                "timeout ({})",
+                rec.timeout.as_deref().unwrap_or("?")
+            )),
+            (false, false) => Verdict::Neutral,
+        };
+    }
+    if listed {
+        return Verdict::Fail(format!("outcome {}", rec.outcome));
+    }
+    if rec.outcome == "ok" {
+        Verdict::Ok
+    } else {
+        Verdict::Neutral
+    }
+}
+
+/// What a run did to the health gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HealthEvent {
+    /// Not counted: gate off, version no longer current, already healthy, or a neutral run.
+    NotTracked,
+    Counted {
+        consecutive_ok: u32,
+        consecutive_fail: u32,
+    },
+    Promoted,
+    RolledBack {
+        from: String,
+        to: String,
+    },
+    /// The failure limit was reached but there is nothing (valid) to roll back to.
+    CannotRollBack(String),
 }
 
 /// A verified installed version, ready to run.
@@ -53,11 +142,16 @@ pub enum SyncOutcome {
         version: String,
         previous: Option<String>,
     },
+    /// The newest release was rolled back automatically before; it is not installed again.
+    Quarantined(String),
 }
 
 pub struct Store {
     root: PathBuf,
     manager_version: String,
+    health: HealthCheckConfig,
+    /// Serializes read-modify-write of `state.json` (runs on several devices finish at once).
+    lock: Mutex<()>,
 }
 
 impl Store {
@@ -65,7 +159,20 @@ impl Store {
         Store {
             root: data_dir.join("store"),
             manager_version: manager_version.to_string(),
+            health: HealthCheckConfig::default(),
+            lock: Mutex::new(()),
         }
+    }
+
+    pub fn with_health_check(mut self, health: HealthCheckConfig) -> Self {
+        self.health = health;
+        self
+    }
+
+    fn guard(&self) -> Result<MutexGuard<'_, ()>, String> {
+        self.lock
+            .lock()
+            .map_err(|_| "store lock poisoned".to_string())
     }
 
     pub fn bot_dir(&self, bot: &str) -> PathBuf {
@@ -184,14 +291,15 @@ impl Store {
         }
         let version = manifest.version.clone();
         let state = self.load_state(&bot.name);
-        let current = state
-            .channels
-            .get(channel.as_str())
-            .and_then(|c| c.current.clone());
+        let ch_state = state.channels.get(channel.as_str());
+        let current = ch_state.and_then(|c| c.current.clone());
         if current.as_deref() == Some(version.as_str())
             && self.verify_version(&bot.name, &version).is_ok()
         {
             return Ok(SyncOutcome::UpToDate(version));
+        }
+        if ch_state.is_some_and(|c| c.quarantined.iter().any(|q| q.version == version)) {
+            return Ok(SyncOutcome::Quarantined(version));
         }
 
         let target = self.version_dir(&bot.name, &version);
@@ -277,6 +385,7 @@ impl Store {
         version: &str,
         tag: Option<&str>,
     ) -> Result<Option<String>, String> {
+        let _g = self.guard()?;
         let mut state = self.load_state(bot);
         state.bot = bot.to_string();
         let ch = state
@@ -287,6 +396,20 @@ impl Store {
         if old.as_deref() != Some(version) {
             ch.previous = old.clone();
             ch.current = Some(version.to_string());
+            ch.health = if self.health.enabled {
+                Health::Pending {
+                    consecutive_ok: 0,
+                    consecutive_fail: 0,
+                    installed_ts: now_ms(),
+                }
+            } else {
+                Health::Healthy
+            };
+            // Quarantine entries older than the new version can no longer be selected.
+            if let Some(new) = Version::parse(version) {
+                ch.quarantined
+                    .retain(|q| Version::parse(&q.version).is_none_or(|v| v >= new));
+            }
         }
         ch.tag = tag.map(str::to_string);
         ch.updated_ts = now_ms();
@@ -294,13 +417,13 @@ impl Store {
         Ok(old.filter(|o| o != version))
     }
 
-    /// Swaps `current` and `previous` of a channel after re-verifying the previous version.
-    pub fn rollback(&self, bot: &str, channel: Channel) -> Result<(String, String), String> {
-        let mut state = self.load_state(bot);
-        let ch = state
-            .channels
-            .get_mut(channel.as_str())
-            .ok_or_else(|| format!("{bot} has no {} install", channel.as_str()))?;
+    /// Swaps `current` and `previous` in memory after re-verifying the previous version.
+    fn swap_to_previous(
+        &self,
+        bot: &str,
+        channel: Channel,
+        ch: &mut ChannelState,
+    ) -> Result<(String, String), String> {
         let previous = ch
             .previous
             .clone()
@@ -312,8 +435,125 @@ impl Store {
         ch.previous = Some(current.clone()).filter(|c| !c.is_empty());
         ch.tag = None;
         ch.updated_ts = now_ms();
-        self.save_state(bot, &state)?;
+        // The version rolled back to ran before; it is not put through the gate again.
+        ch.health = Health::Healthy;
         Ok((current, previous))
+    }
+
+    /// Swaps `current` and `previous` of a channel after re-verifying the previous version.
+    pub fn rollback(&self, bot: &str, channel: Channel) -> Result<(String, String), String> {
+        let _g = self.guard()?;
+        let mut state = self.load_state(bot);
+        let ch = state
+            .channels
+            .get_mut(channel.as_str())
+            .ok_or_else(|| format!("{bot} has no {} install", channel.as_str()))?;
+        let swapped = self.swap_to_previous(bot, channel, ch)?;
+        self.save_state(bot, &state)?;
+        Ok(swapped)
+    }
+
+    /// Counts a finished run of `version` toward the channel's health gate. On the failure
+    /// limit it rolls back to `previous` and quarantines the failed version.
+    pub fn record_run(
+        &self,
+        bot: &str,
+        channel: Channel,
+        version: &str,
+        verdict: &Verdict,
+    ) -> Result<HealthEvent, String> {
+        if !self.health.enabled || *verdict == Verdict::Neutral {
+            return Ok(HealthEvent::NotTracked);
+        }
+        let _g = self.guard()?;
+        let mut state = self.load_state(bot);
+        let Some(ch) = state.channels.get_mut(channel.as_str()) else {
+            return Ok(HealthEvent::NotTracked);
+        };
+        let Health::Pending {
+            consecutive_ok,
+            consecutive_fail,
+            installed_ts,
+        } = ch.health.clone()
+        else {
+            return Ok(HealthEvent::NotTracked);
+        };
+        if ch.current.as_deref() != Some(version) {
+            return Ok(HealthEvent::NotTracked);
+        }
+        let (ok, fail) = match verdict {
+            Verdict::Ok => (consecutive_ok + 1, 0),
+            _ => (0, consecutive_fail + 1),
+        };
+        let event = if ok >= self.health.min_success_runs {
+            ch.health = Health::Healthy;
+            HealthEvent::Promoted
+        } else if fail >= self.health.max_failures_before_rollback {
+            let reason = match verdict {
+                Verdict::Fail(r) => format!("{fail} consecutive failed runs, last: {r}"),
+                _ => String::new(),
+            };
+            let mut trial = ch.clone();
+            match self.swap_to_previous(bot, channel, &mut trial) {
+                Ok((from, to)) => {
+                    trial.quarantined.retain(|q| q.version != from);
+                    trial.quarantined.push(QuarantinedVersion {
+                        version: from.clone(),
+                        reason,
+                        ts: now_ms(),
+                    });
+                    *ch = trial;
+                    HealthEvent::RolledBack { from, to }
+                }
+                Err(e) => {
+                    ch.health = Health::Pending {
+                        consecutive_ok: ok,
+                        consecutive_fail: fail,
+                        installed_ts,
+                    };
+                    HealthEvent::CannotRollBack(e)
+                }
+            }
+        } else {
+            ch.health = Health::Pending {
+                consecutive_ok: ok,
+                consecutive_fail: fail,
+                installed_ts,
+            };
+            HealthEvent::Counted {
+                consecutive_ok: ok,
+                consecutive_fail: fail,
+            }
+        };
+        self.save_state(bot, &state)?;
+        Ok(event)
+    }
+
+    /// Clears quarantine for one version, or for all versions of the channel. Returns the
+    /// versions removed.
+    pub fn unquarantine(
+        &self,
+        bot: &str,
+        channel: Channel,
+        version: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let _g = self.guard()?;
+        let mut state = self.load_state(bot);
+        let Some(ch) = state.channels.get_mut(channel.as_str()) else {
+            return Ok(Vec::new());
+        };
+        let mut removed = Vec::new();
+        ch.quarantined.retain(|q| {
+            let hit = version.is_none_or(|v| v == q.version);
+            if hit {
+                removed.push(q.version.clone());
+            }
+            !hit
+        });
+        if !removed.is_empty() {
+            self.save_state(bot, &state)?;
+        }
+        Ok(removed)
     }
 
     /// Removes versions no channel references. A version still running cannot be deleted on
@@ -648,6 +888,272 @@ pub mod tests {
             .expect_err("min")
             .contains("needs manager"));
         assert!(store.load_state("fillwords").channels.is_empty());
+    }
+
+    pub fn run_record(version: &str, outcome: &str) -> RunRecord {
+        RunRecord {
+            run_id: "r".into(),
+            bot: "fillwords".into(),
+            version: version.into(),
+            channel: "stable".into(),
+            device: "D".into(),
+            started_ts: 1,
+            finished_ts: 2,
+            duration_ms: 1,
+            exit_code: Some(0),
+            outcome: outcome.into(),
+            timeout: None,
+            levels_done: 0,
+            events: BTreeMap::new(),
+            invalid_lines: 0,
+            protocol_warnings: vec![],
+            report_present: true,
+            report_outcome: None,
+            errors_total: 0,
+            fatal_error: None,
+            unknowns: BTreeMap::new(),
+            new_unknown_reasons: vec![],
+            collected_files: vec![],
+            run_dir: String::new(),
+            collected_dir: None,
+            needs_triage: false,
+            triage_reasons: vec![],
+            auto_rolled_back: false,
+            rolled_back_from: None,
+            rolled_back_to: None,
+        }
+    }
+
+    #[test]
+    fn verdicts() {
+        let cfg = HealthCheckConfig::default();
+        let v = |r: &RunRecord| verdict(&cfg, r);
+        assert_eq!(v(&run_record("1.0.0", "ok")), Verdict::Ok);
+        for o in ["error", "bad_args", "stuck"] {
+            assert!(
+                matches!(v(&run_record("1.0.0", o)), Verdict::Fail(_)),
+                "{o}"
+            );
+        }
+        for o in [
+            "device",
+            "cancelled",
+            "unsupported_game",
+            "root_required",
+            "spawn_error",
+        ] {
+            assert_eq!(v(&run_record("1.0.0", o)), Verdict::Neutral, "{o}");
+        }
+        let mut t = run_record("1.0.0", "timeout");
+        t.timeout = Some("stall".into());
+        t.levels_done = 3;
+        assert!(matches!(v(&t), Verdict::Fail(_)), "a stall fails");
+        t.timeout = Some("wall".into());
+        assert_eq!(v(&t), Verdict::Ok, "a productive wall timeout is healthy");
+        t.levels_done = 0;
+        assert!(matches!(v(&t), Verdict::Fail(_)));
+        let mut p = run_record("1.0.0", "ok");
+        p.protocol_warnings.push("no finished event".into());
+        assert!(matches!(v(&p), Verdict::Fail(r) if r.contains("protocol")));
+        let mut d = run_record("1.0.0", "device");
+        d.protocol_warnings.push("no finished event".into());
+        assert!(matches!(v(&d), Verdict::Fail(_)), "violations are bot bugs");
+        let mut s = run_record("1.0.0", "spawn_error");
+        s.protocol_warnings.push("cannot start".into());
+        assert_eq!(v(&s), Verdict::Neutral);
+    }
+
+    fn two_versions(t: &TempDir) -> (Store, FakeSource, BotConfig) {
+        let store = Store::new(t.path(), "0.1.0");
+        let src = FakeSource::default();
+        let bot = bot_config("fillwords");
+        publish(&src, "fillwords", "1.0.0", false, "2026-12-01T00:00:00Z");
+        store.sync(&bot, Channel::Stable, &src).expect("1.0.0");
+        publish(&src, "fillwords", "1.1.0", false, "2026-12-02T00:00:00Z");
+        store.sync(&bot, Channel::Stable, &src).expect("1.1.0");
+        (store, src, bot)
+    }
+
+    fn fail() -> Verdict {
+        Verdict::Fail("outcome error".into())
+    }
+
+    #[test]
+    fn health_gate_promotes_after_clean_runs() {
+        let t = TempDir::new("health-ok");
+        let (store, _, _) = two_versions(&t);
+        let store = store.with_health_check(HealthCheckConfig {
+            min_success_runs: 2,
+            ..HealthCheckConfig::default()
+        });
+        let ch = |s: &Store| s.load_state("fillwords").channels["stable"].clone();
+        assert!(matches!(ch(&store).health, Health::Pending { .. }));
+        let r = |v: &Verdict| store.record_run("fillwords", Channel::Stable, "1.1.0", v);
+        assert_eq!(
+            r(&fail()),
+            Ok(HealthEvent::Counted {
+                consecutive_ok: 0,
+                consecutive_fail: 1
+            })
+        );
+        assert_eq!(r(&Verdict::Neutral), Ok(HealthEvent::NotTracked));
+        assert_eq!(
+            r(&Verdict::Ok),
+            Ok(HealthEvent::Counted {
+                consecutive_ok: 1,
+                consecutive_fail: 0
+            }),
+            "a success resets the failure streak"
+        );
+        assert_eq!(r(&Verdict::Ok), Ok(HealthEvent::Promoted));
+        assert_eq!(ch(&store).health, Health::Healthy);
+        // Once healthy, failures no longer roll back.
+        assert_eq!(r(&fail()), Ok(HealthEvent::NotTracked));
+        assert_eq!(r(&fail()), Ok(HealthEvent::NotTracked));
+        assert_eq!(ch(&store).current.as_deref(), Some("1.1.0"));
+        // A run of a version that is no longer current is ignored.
+        assert_eq!(
+            store.record_run("fillwords", Channel::Stable, "1.0.0", &fail()),
+            Ok(HealthEvent::NotTracked)
+        );
+    }
+
+    #[test]
+    fn repeated_failures_roll_back_quarantine_and_sync_skips() {
+        let t = TempDir::new("health-rollback");
+        let (store, src, bot) = two_versions(&t);
+        let r = |v: &Verdict| store.record_run("fillwords", Channel::Stable, "1.1.0", v);
+        assert!(matches!(r(&fail()), Ok(HealthEvent::Counted { .. })));
+        assert!(matches!(r(&Verdict::Neutral), Ok(HealthEvent::NotTracked)));
+        assert_eq!(
+            r(&fail()),
+            Ok(HealthEvent::RolledBack {
+                from: "1.1.0".into(),
+                to: "1.0.0".into()
+            })
+        );
+        let ch = store.load_state("fillwords").channels["stable"].clone();
+        assert_eq!(ch.current.as_deref(), Some("1.0.0"));
+        assert_eq!(ch.previous.as_deref(), Some("1.1.0"));
+        assert_eq!(ch.health, Health::Healthy);
+        assert_eq!(ch.quarantined.len(), 1);
+        assert_eq!(ch.quarantined[0].version, "1.1.0");
+        assert!(ch.quarantined[0].reason.contains("2 consecutive"));
+
+        // sync does not reinstall the quarantined release.
+        assert_eq!(
+            store.sync(&bot, Channel::Stable, &src),
+            Ok(SyncOutcome::Quarantined("1.1.0".into()))
+        );
+        assert_eq!(
+            store
+                .installed("fillwords", Channel::Stable)
+                .expect("cur")
+                .version,
+            "1.0.0"
+        );
+        // A newer release installs, and the older quarantine entry is dropped.
+        publish(&src, "fillwords", "1.2.0", false, "2026-12-03T00:00:00Z");
+        assert_eq!(
+            store.sync(&bot, Channel::Stable, &src),
+            Ok(SyncOutcome::Installed {
+                version: "1.2.0".into(),
+                previous: Some("1.0.0".into())
+            })
+        );
+        let ch = store.load_state("fillwords").channels["stable"].clone();
+        assert!(ch.quarantined.is_empty());
+        assert!(matches!(ch.health, Health::Pending { .. }));
+    }
+
+    #[test]
+    fn unquarantine_lets_sync_install_again() {
+        let t = TempDir::new("unquarantine");
+        let (store, src, bot) = two_versions(&t);
+        for _ in 0..2 {
+            store
+                .record_run("fillwords", Channel::Stable, "1.1.0", &fail())
+                .expect("record");
+        }
+        assert_eq!(
+            store.unquarantine("fillwords", Channel::Stable, Some("9.9.9")),
+            Ok(vec![])
+        );
+        assert_eq!(
+            store.unquarantine("fillwords", Channel::Stable, None),
+            Ok(vec!["1.1.0".to_string()])
+        );
+        assert_eq!(
+            store.sync(&bot, Channel::Stable, &src),
+            Ok(SyncOutcome::Installed {
+                version: "1.1.0".into(),
+                previous: Some("1.0.0".into())
+            })
+        );
+    }
+
+    #[test]
+    fn no_previous_or_broken_previous_cannot_roll_back() {
+        let t = TempDir::new("health-noprev");
+        let store = Store::new(t.path(), "0.1.0");
+        let src = FakeSource::default();
+        let bot = bot_config("fillwords");
+        publish(&src, "fillwords", "1.0.0", false, "2026-12-01T00:00:00Z");
+        store.sync(&bot, Channel::Stable, &src).expect("1.0.0");
+        let r = || store.record_run("fillwords", Channel::Stable, "1.0.0", &fail());
+        r().expect("1");
+        assert!(matches!(r(), Ok(HealthEvent::CannotRollBack(e)) if e.contains("no previous")));
+        assert!(matches!(
+            store.load_state("fillwords").channels["stable"].health,
+            Health::Pending {
+                consecutive_fail: 2,
+                ..
+            }
+        ));
+
+        // Disabled gate: installs start healthy and nothing is counted.
+        let t2 = TempDir::new("health-off");
+        let off = Store::new(t2.path(), "0.1.0").with_health_check(HealthCheckConfig {
+            enabled: false,
+            ..HealthCheckConfig::default()
+        });
+        off.sync(&bot, Channel::Stable, &src).expect("sync");
+        assert_eq!(
+            off.load_state("fillwords").channels["stable"].health,
+            Health::Healthy
+        );
+        assert_eq!(
+            off.record_run("fillwords", Channel::Stable, "1.0.0", &fail()),
+            Ok(HealthEvent::NotTracked)
+        );
+    }
+
+    #[test]
+    fn phase2_state_files_still_load() {
+        let t = TempDir::new("state-compat");
+        let store = Store::new(t.path(), "0.1.0");
+        let p = store.state_path("fillwords");
+        fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &p,
+            br#"{"bot":"fillwords","channels":{"beta":{"current":"0.2.0-beta.1","previous":null,"tag":"v0.2.0-beta.1","updated_ts":5}}}"#,
+        )
+        .expect("w");
+        let s = store.load_state("fillwords");
+        let beta = &s.channels["beta"];
+        assert_eq!(beta.current.as_deref(), Some("0.2.0-beta.1"));
+        assert_eq!(beta.health, Health::Healthy);
+        assert!(beta.quarantined.is_empty());
+        let round: BotState =
+            serde_json::from_slice(&serde_json::to_vec(&s).expect("ser")).expect("de");
+        assert_eq!(round, s);
+        let pending = serde_json::to_value(Health::Pending {
+            consecutive_ok: 1,
+            consecutive_fail: 0,
+            installed_ts: 9,
+        })
+        .expect("json");
+        assert_eq!(pending["state"], "pending");
     }
 
     #[test]

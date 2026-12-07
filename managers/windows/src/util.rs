@@ -244,6 +244,68 @@ pub mod testutil {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+
+    /// One request seen by `http_stub`. `head` is the request line and headers, lowercased.
+    #[derive(Debug, Clone)]
+    pub struct Req {
+        pub method: String,
+        pub path: String,
+        pub head: String,
+        pub body: Vec<u8>,
+    }
+
+    pub type Handler = Box<dyn Fn(&Req) -> (u16, String) + Send + Sync>;
+
+    /// HTTP/1.1 stub server on 127.0.0.1: `handler` answers every request (status, JSON body).
+    /// Returns its base URL and the requests it saw.
+    pub fn http_stub(handler: Handler) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Req>>>) {
+        use std::io::{BufRead, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                let raw_path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let head = head.to_ascii_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                let req = Req {
+                    method: head
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_uppercase(),
+                    path: raw_path,
+                    head: head.clone(),
+                    body,
+                };
+                let (status, resp_body) = handler(&req);
+                log.lock().expect("lock").push(req);
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (base, seen)
+    }
 }
 
 #[cfg(test)]

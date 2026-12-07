@@ -56,6 +56,30 @@ pub struct RunRecord {
     pub collected_dir: Option<String>,
     pub needs_triage: bool,
     pub triage_reasons: Vec<String>,
+    /// The health gate rolled this run's version back right after the run.
+    #[serde(default)]
+    pub auto_rolled_back: bool,
+    #[serde(default)]
+    pub rolled_back_from: Option<String>,
+    #[serde(default)]
+    pub rolled_back_to: Option<String>,
+}
+
+impl RunRecord {
+    /// Marks the run for the fix loop after the fact (for example after an auto-rollback).
+    pub fn add_triage_reason(&mut self, reason: String) {
+        self.needs_triage = true;
+        if !self.triage_reasons.contains(&reason) {
+            self.triage_reasons.push(reason);
+        }
+    }
+}
+
+/// A run's record before its evidence is copied: the caller may still add triage reasons.
+#[derive(Debug, Clone)]
+pub struct Analyzed {
+    pub record: RunRecord,
+    files: Vec<(PathBuf, String)>,
 }
 
 pub struct Collector {
@@ -75,7 +99,16 @@ impl Collector {
         self.root.join(HISTORY_FILE)
     }
 
+    /// `analyze` then `finish`, with nothing in between (the manager adds health results).
+    #[cfg(test)]
     pub fn collect(&self, ctx: &RunContext, result: &RunResult) -> Result<RunRecord, String> {
+        let analyzed = self.analyze(ctx, result)?;
+        self.finish(ctx, analyzed)
+    }
+
+    /// Reads the run's report and evidence list and decides `needs_triage`. Nothing is copied
+    /// or appended yet (see `finish`).
+    pub fn analyze(&self, ctx: &RunContext, result: &RunResult) -> Result<Analyzed, String> {
         let report: Option<Value> = fs::read(ctx.run_dir.join(REPORT_FILE))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
@@ -176,40 +209,6 @@ impl Collector {
         }
         let needs_triage = !triage.is_empty();
 
-        // Copy evidence; for triage runs also the run's own logs and report.
-        if needs_triage {
-            for extra in [REPORT_FILE, EVENTS_FILE, STDERR_FILE] {
-                let p = ctx.run_dir.join(extra);
-                if p.is_file() {
-                    files.push((p, extra.to_string()));
-                }
-            }
-        }
-        let mut collected_files = Vec::new();
-        let mut collected_dir = None;
-        if !files.is_empty() {
-            let dest = self.root.join("unknowns").join(&ctx.bot).join(&ctx.run_id);
-            for (src, rel) in &files {
-                let to = dest.join(rel);
-                if let Some(parent) = to.parent() {
-                    fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-                }
-                if fs::copy(src, &to).is_ok() {
-                    collected_files.push(rel.clone());
-                }
-            }
-            let index = serde_json::json!({
-                "run_id": ctx.run_id, "bot": ctx.bot, "version": ctx.version, "device": ctx.device,
-                "outcome": result.outcome, "unknowns": unknowns, "files": collected_files,
-            });
-            write_atomic(
-                &dest.join("index.json"),
-                &serde_json::to_vec_pretty(&index).unwrap_or_default(),
-            )
-            .map_err(|e| e.to_string())?;
-            collected_dir = Some(dest.to_string_lossy().to_string());
-        }
-
         let record = RunRecord {
             run_id: ctx.run_id.clone(),
             bot: ctx.bot.clone(),
@@ -240,12 +239,60 @@ impl Collector {
             fatal_error,
             unknowns,
             new_unknown_reasons,
-            collected_files,
+            collected_files: Vec::new(),
             run_dir: ctx.run_dir.to_string_lossy().to_string(),
-            collected_dir,
+            collected_dir: None,
             needs_triage,
             triage_reasons: triage,
+            auto_rolled_back: false,
+            rolled_back_from: None,
+            rolled_back_to: None,
         };
+        Ok(Analyzed { record, files })
+    }
+
+    /// Copies the evidence to `collected/unknowns/<bot>/<run_id>/` (with the run's report and
+    /// logs when it needs triage) and appends the record to `history.jsonl`.
+    pub fn finish(&self, ctx: &RunContext, analyzed: Analyzed) -> Result<RunRecord, String> {
+        let Analyzed {
+            mut record,
+            mut files,
+        } = analyzed;
+        if record.needs_triage {
+            for extra in [REPORT_FILE, EVENTS_FILE, STDERR_FILE] {
+                let p = ctx.run_dir.join(extra);
+                if p.is_file() {
+                    files.push((p, extra.to_string()));
+                }
+            }
+        }
+        if !files.is_empty() {
+            let dest = self.root.join("unknowns").join(&ctx.bot).join(&ctx.run_id);
+            for (src, rel) in &files {
+                let to = dest.join(rel);
+                if let Some(parent) = to.parent() {
+                    fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+                }
+                if fs::copy(src, &to).is_ok() {
+                    record.collected_files.push(rel.clone());
+                }
+            }
+            let index = serde_json::json!({
+                "run_id": ctx.run_id, "bot": ctx.bot, "version": ctx.version, "device": ctx.device,
+                "outcome": record.outcome, "unknowns": record.unknowns,
+                "files": record.collected_files, "triage_reasons": record.triage_reasons,
+            });
+            write_atomic(
+                &dest.join("index.json"),
+                &serde_json::to_vec_pretty(&index).unwrap_or_default(),
+            )
+            .map_err(|e| e.to_string())?;
+            record.collected_dir = Some(dest.to_string_lossy().to_string());
+        }
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| "collector lock poisoned".to_string())?;
         fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
         let mut line = serde_json::to_string(&record).map_err(|e| e.to_string())?;
         line.push('\n');
@@ -286,13 +333,21 @@ impl Collector {
 
     /// Last `limit` records, oldest first.
     pub fn history(&self, limit: usize) -> Vec<RunRecord> {
-        let text = fs::read_to_string(self.history_path()).unwrap_or_default();
-        let all: Vec<RunRecord> = text
-            .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect();
+        let all = self.all_records();
         let skip = all.len().saturating_sub(limit);
         all.into_iter().skip(skip).collect()
+    }
+
+    /// Every record in `history.jsonl`, oldest first (unreadable lines are skipped).
+    pub fn all_records(&self) -> Vec<RunRecord> {
+        let text = fs::read_to_string(self.history_path()).unwrap_or_default();
+        text.lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 }
 

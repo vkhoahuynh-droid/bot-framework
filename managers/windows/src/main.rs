@@ -1,8 +1,11 @@
-//! Windows bot manager (Bot Manager plan, Phase 2).
+//! Windows bot manager (Bot Manager plan, Phases 2 and 3).
 //!
 //! Installs bots from GitHub Releases (verified, atomic, with rollback), discovers adb devices,
 //! runs bots under a watchdog on several devices in parallel, and collects reports and unknowns.
+//! Phase 3 adds the fix loop: diagnostic bundles and `bot-failure` issues for triaged runs,
+//! and a post-update health gate with automatic rollback.
 
+mod bundle;
 mod collect;
 mod config;
 mod devices;
@@ -12,6 +15,7 @@ mod release;
 mod runner;
 mod scheduler;
 mod store;
+mod triage;
 mod util;
 
 #[cfg(all(test, windows))]
@@ -38,10 +42,15 @@ commands:
   run-once [--bot <name>] [--device <serial>]
                                            run eligible bots now (devices in parallel)
   daemon                                   poll releases and run on schedule until Ctrl-C
-  status                                   installed versions and recent runs
+  status                                   installed versions, health and recent runs
+  report-triage [--dry-run]                upload bundles and open bot-failure issues for
+                                           runs that need triage and are not reported yet
+  unquarantine <bot> [<version>] [--channel stable|beta]
+                                           let sync install an auto-rolled-back version again
 
 options:
   --config <path>   config file (default: $BOT_MANAGER_CONFIG or .\\manager.json)
+  --dry-run         report-triage: show what would be sent; send and write nothing
   --help, --version
 
 The GitHub token is read from the environment variable named by github_token_env
@@ -54,6 +63,7 @@ struct Cli {
     bot: Option<String>,
     device: Option<String>,
     channel: Option<String>,
+    dry_run: bool,
 }
 
 fn parse_cli(args: Vec<String>) -> Result<Option<Cli>, String> {
@@ -66,6 +76,7 @@ fn parse_cli(args: Vec<String>) -> Result<Option<Cli>, String> {
         bot: None,
         device: None,
         channel: None,
+        dry_run: false,
     };
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -89,6 +100,7 @@ fn parse_cli(args: Vec<String>) -> Result<Option<Cli>, String> {
             "--bot" => cli.bot = Some(value("--bot")?),
             "--device" => cli.device = Some(value("--device")?),
             "--channel" => cli.channel = Some(value("--channel")?),
+            "--dry-run" if inline.is_none() => cli.dry_run = true,
             f if f.starts_with('-') => return Err(format!("unknown option {f}")),
             _ if cli.command.is_empty() => cli.command = a,
             _ => cli.positional.push(a),
@@ -133,9 +145,47 @@ fn build_manager(cfg: Config) -> Result<Manager, String> {
             cfg.github_token_env
         );
     }
-    let source = GitHubClient::new(&cfg.api_base, token)?;
+    let secrets: Vec<String> = token.iter().cloned().collect();
+    let client = GitHubClient::new(&cfg.api_base, token)?;
     let adb = AdbExe::new(util::resolve_program(&cfg.adb_path));
-    Ok(Manager::new(cfg, Box::new(adb), Box::new(source)))
+    Ok(Manager::new(cfg, Box::new(adb), Box::new(client.clone()))
+        .with_github(Box::new(client), secrets))
+}
+
+/// Channel from `--channel`, or the bot's configured channel.
+fn channel_arg(mgr: &Manager, cli: &Cli, bot: &str) -> Result<Channel, String> {
+    let bot_cfg = mgr
+        .cfg
+        .bot(bot)
+        .ok_or_else(|| format!("no bot named {bot}"))?;
+    match &cli.channel {
+        Some(c) => Channel::parse(c).ok_or_else(|| "--channel must be stable or beta".into()),
+        None => Ok(bot_cfg.channel),
+    }
+}
+
+fn report_triage(mgr: &Manager, dry_run: bool) -> Result<bool, String> {
+    let outcomes = triage::report_pending(mgr, dry_run)?;
+    if outcomes.is_empty() {
+        println!("nothing to report: no unreported runs need triage");
+        return Ok(true);
+    }
+    let mut ok = true;
+    for o in &outcomes {
+        let what = match &o.action {
+            triage::Action::Opened { issue, url } => format!("opened #{issue} {url}"),
+            triage::Action::Commented { issue } => format!("commented on #{issue}"),
+            triage::Action::Counted { issue } => format!("duplicate of #{issue}"),
+            triage::Action::Skipped(r) => format!("skipped: {r}"),
+            triage::Action::DryRun(d) => format!("dry run: {d}"),
+            triage::Action::Failed(e) => {
+                ok = false;
+                format!("FAILED (will retry): {e}")
+            }
+        };
+        println!("{} {} [{}]: {what}", o.bot, o.run_id, o.fingerprint);
+    }
+    Ok(ok)
 }
 
 fn run(cli: Cli) -> Result<bool, String> {
@@ -150,17 +200,41 @@ fn run(cli: Cli) -> Result<bool, String> {
         "sync" => Ok(mgr.sync(cli.bot.as_deref())),
         "rollback" => {
             let bot = cli.positional.first().ok_or("rollback needs a bot name")?;
-            let bot_cfg = mgr
-                .cfg
-                .bot(bot)
-                .ok_or_else(|| format!("no bot named {bot}"))?;
-            let channel = match &cli.channel {
-                Some(c) => Channel::parse(c).ok_or("--channel must be stable or beta")?,
-                None => bot_cfg.channel,
-            };
+            let channel = channel_arg(&mgr, &cli, bot)?;
             let (from, to) = mgr.store.rollback(bot, channel)?;
             log!("rollback", "{bot} {}: {from} -> {to}", channel.as_str());
             Ok(true)
+        }
+        "unquarantine" => {
+            let bot = cli
+                .positional
+                .first()
+                .ok_or("unquarantine needs a bot name")?;
+            let channel = channel_arg(&mgr, &cli, bot)?;
+            let version = cli.positional.get(1).map(String::as_str);
+            let removed = mgr.store.unquarantine(bot, channel, version)?;
+            if removed.is_empty() {
+                println!(
+                    "{bot} {}: nothing quarantined{}",
+                    channel.as_str(),
+                    version.map(|v| format!(" for {v}")).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "{bot} {}: released {} from quarantine; the next sync may install it",
+                    channel.as_str(),
+                    removed.join(", ")
+                );
+            }
+            Ok(true)
+        }
+        "report-triage" => {
+            if !mgr.cfg.fix_loop.enabled && !cli.dry_run {
+                return Err(
+                    "fix_loop.enabled is false in the config; enable it or use --dry-run".into(),
+                );
+            }
+            report_triage(&mgr, cli.dry_run)
         }
         "devices" => cmd_devices(&mgr),
         "run-once" => {
@@ -169,7 +243,14 @@ fn run(cli: Cli) -> Result<bool, String> {
             let _ = ctrlc::set_handler(move || c.store(true, Ordering::SeqCst));
             let results =
                 scheduler::run_once(&mgr, cli.bot.as_deref(), cli.device.as_deref(), &cancel)?;
-            Ok(summarize(&results))
+            let ok = summarize(&results);
+            if mgr.cfg.fix_loop.enabled {
+                // A failed report is retried by the next run-once, daemon or report-triage.
+                if let Err(e) = report_triage(&mgr, false) {
+                    log!("triage", "report pass failed: {e}");
+                }
+            }
+            Ok(ok)
         }
         "daemon" => {
             let stop = Arc::new(AtomicBool::new(false));
@@ -292,21 +373,60 @@ fn cmd_status(mgr: &Manager) {
                 "    {ch}: current {current} ({ok}), previous {}",
                 s.previous.as_deref().unwrap_or("-")
             );
+            if s.current.is_some() {
+                let health = match &s.health {
+                    store::Health::Healthy => "healthy".to_string(),
+                    store::Health::Pending {
+                        consecutive_ok,
+                        consecutive_fail,
+                        ..
+                    } => format!(
+                        "pending ({consecutive_ok}/{} clean runs, {consecutive_fail}/{} failures before rollback)",
+                        mgr.cfg.health_check.min_success_runs,
+                        mgr.cfg.health_check.max_failures_before_rollback
+                    ),
+                };
+                println!(
+                    "        health: {health}{}",
+                    if mgr.cfg.health_check.enabled {
+                        ""
+                    } else {
+                        " (health_check disabled)"
+                    }
+                );
+            }
+            for q in &s.quarantined {
+                println!("        quarantined: {} ({})", q.version, q.reason);
+            }
         }
     }
+    println!(
+        "fix loop: {}, {} run(s) waiting to be reported",
+        if mgr.cfg.fix_loop.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        triage::pending_count(mgr)
+    );
     let history = mgr.collector.history(10);
     if !history.is_empty() {
         println!("recent runs:");
         for r in history {
             println!(
-                "    {} {} {} on {}: {} ({} levels){}",
+                "    {} {} {} on {}: {} ({} levels){}{}",
                 r.run_id,
                 r.bot,
                 r.version,
                 r.device,
                 r.outcome,
                 r.levels_done,
-                if r.needs_triage { " needs triage" } else { "" }
+                if r.needs_triage { " needs triage" } else { "" },
+                if r.auto_rolled_back {
+                    " [auto-rolled back]"
+                } else {
+                    ""
+                }
             );
         }
     }
@@ -376,7 +496,53 @@ mod tests {
         assert_eq!(c.channel.as_deref(), Some("beta"));
         assert!(parse(&[]).expect("ok").is_none());
         assert!(parse(&["--help"]).expect("ok").is_none());
+        let c = parse(&["report-triage", "--dry-run"])
+            .expect("ok")
+            .expect("cli");
+        assert!(c.dry_run);
+        let c = parse(&["unquarantine", "fillwords", "1.1.0", "--channel=beta"])
+            .expect("ok")
+            .expect("cli");
+        assert_eq!(c.positional, vec!["fillwords", "1.1.0"]);
+        assert_eq!(c.channel.as_deref(), Some("beta"));
+        assert!(!c.dry_run);
+        assert!(parse(&["report-triage", "--dry-run=yes"]).is_err());
         assert!(parse(&["sync", "--bogus"]).is_err());
         assert!(parse(&["sync", "--bot"]).is_err());
+    }
+
+    #[test]
+    fn report_triage_command_dry_run_and_gate() {
+        let t = util::testutil::TempDir::new("cli-triage");
+        let cfg_path = t.path().join("manager.json");
+        // No token variable is set: the dry run needs none and must not touch the network.
+        std::fs::write(
+            &cfg_path,
+            r#"{"github_token_env":"BOT_MANAGER_TEST_UNSET_TOKEN","api_base":"http://127.0.0.1:9",
+                "bots":[{"name":"fillwords","repo":"o/fillwords"}]}"#,
+        )
+        .expect("write");
+        let collected = t.path().join("data").join("collected");
+        std::fs::create_dir_all(&collected).expect("mkdir");
+        let mut rec = store::tests::run_record("1.0.0", "error");
+        rec.needs_triage = true;
+        rec.triage_reasons = vec!["outcome error".into()];
+        std::fs::write(
+            collected.join("history.jsonl"),
+            format!("{}\n", serde_json::to_string(&rec).expect("json")),
+        )
+        .expect("write");
+        let cli = |args: &[&str]| {
+            let mut a = vec!["--config", cfg_path.to_str().expect("utf8")];
+            a.extend_from_slice(args);
+            parse(&a).expect("ok").expect("cli")
+        };
+        assert_eq!(run(cli(&["report-triage", "--dry-run"])), Ok(true));
+        assert!(!collected.join(triage::REPORTED_FILE).exists());
+        let err = run(cli(&["report-triage"])).expect_err("disabled");
+        assert!(err.contains("fix_loop.enabled is false"), "{err}");
+        assert_eq!(run(cli(&["status"])), Ok(true));
+        assert_eq!(run(cli(&["unquarantine", "fillwords"])), Ok(true));
+        assert!(run(cli(&["unquarantine"])).is_err());
     }
 }

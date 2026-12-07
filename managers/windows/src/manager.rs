@@ -6,15 +6,15 @@ use crate::config::{BotConfig, Channel, Config};
 use crate::devices::{self, check_gates, Adb, DeviceEntry, Gate, RootInfo};
 use crate::log;
 use crate::manifest::PLATFORM;
-use crate::release::ReleaseSource;
+use crate::release::{GitHubWrite, ReleaseSource};
 use crate::runner::{run_bot, RunSpec, REPORT_FILE};
-use crate::store::{Store, SyncOutcome};
+use crate::store::{verdict, HealthEvent, Store, SyncOutcome};
 use crate::util::safe_component;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const MANAGER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -28,6 +28,12 @@ pub struct Manager {
     pub collector: Collector,
     pub adb: Box<dyn Adb>,
     pub source: Box<dyn ReleaseSource>,
+    /// GitHub writes for the fix loop (bundles and issues). `None` until `with_github`.
+    pub github: Option<Box<dyn GitHubWrite>>,
+    /// Values scrubbed from diagnostic bundles and issue text (the GitHub token).
+    pub secrets: Vec<String>,
+    /// One fix-loop report pass at a time.
+    pub report_lock: Mutex<()>,
 }
 
 /// A gate-checked bot command for one device.
@@ -51,13 +57,23 @@ impl Manager {
     pub fn new(cfg: Config, adb: Box<dyn Adb>, source: Box<dyn ReleaseSource>) -> Self {
         let data_dir = cfg.data_dir();
         Manager {
-            store: Store::new(&data_dir, MANAGER_VERSION),
+            store: Store::new(&data_dir, MANAGER_VERSION)
+                .with_health_check(cfg.health_check.clone()),
             collector: Collector::new(&data_dir),
             data_dir,
             cfg,
             adb,
             source,
+            github: None,
+            secrets: Vec::new(),
+            report_lock: Mutex::new(()),
         }
+    }
+
+    pub fn with_github(mut self, github: Box<dyn GitHubWrite>, secrets: Vec<String>) -> Self {
+        self.github = Some(github);
+        self.secrets = secrets.into_iter().filter(|s| !s.is_empty()).collect();
+        self
     }
 
     /// Installs the newest release for every channel a bot uses. Returns false on any failure.
@@ -78,9 +94,20 @@ impl Manager {
                     }
                     Ok(SyncOutcome::Installed { version, previous }) => log!(
                         "sync",
-                        "{} {ch}: installed {version} (verified; previous {})",
+                        "{} {ch}: installed {version} (verified; previous {}){}",
                         bot.name,
-                        previous.as_deref().unwrap_or("none")
+                        previous.as_deref().unwrap_or("none"),
+                        if self.cfg.health_check.enabled {
+                            "; health check pending"
+                        } else {
+                            ""
+                        }
+                    ),
+                    Ok(SyncOutcome::Quarantined(v)) => log!(
+                        "sync",
+                        "{} {ch}: newest release {v} was rolled back automatically and stays \
+                         quarantined until a newer release is published (or run unquarantine)",
+                        bot.name
                     ),
                     Err(e) => {
                         ok = false;
@@ -270,7 +297,9 @@ impl Manager {
             device: run.serial.clone(),
             run_dir: run.spec.run_dir.clone(),
         };
-        let record = self.collector.collect(&ctx, &result)?;
+        let mut analyzed = self.collector.analyze(&ctx, &result)?;
+        self.apply_health(run, &mut analyzed.record);
+        let record = self.collector.finish(&ctx, analyzed)?;
         log!(
             "run",
             "{} on {}: {} (exit {:?}, {} levels, {}s){}",
@@ -290,6 +319,51 @@ impl Manager {
             prune_runs(parent, KEEP_RUNS);
         }
         Ok(record)
+    }
+
+    /// Counts the run toward the post-update health gate; on an automatic rollback the record
+    /// says so and is marked for triage.
+    fn apply_health(&self, run: &PreparedRun, rec: &mut RunRecord) {
+        if !self.cfg.health_check.enabled {
+            return;
+        }
+        let v = verdict(&self.cfg.health_check, rec);
+        let ch = run.channel.as_str();
+        match self.store.record_run(&run.bot, run.channel, &run.version, &v) {
+            Ok(HealthEvent::NotTracked) => {}
+            Ok(HealthEvent::Counted {
+                consecutive_ok,
+                consecutive_fail,
+            }) => log!(
+                "health",
+                "{} {} ({ch}): pending, {consecutive_ok} clean / {consecutive_fail} failed run(s) in a row",
+                run.bot,
+                run.version
+            ),
+            Ok(HealthEvent::Promoted) => {
+                log!("health", "{} {} ({ch}): healthy", run.bot, run.version)
+            }
+            Ok(HealthEvent::RolledBack { from, to }) => {
+                log!(
+                    "health",
+                    "AUTO-ROLLBACK {} ({ch}): {from} -> {to} after {} failed run(s); {from} is \
+                     quarantined until a newer release is published",
+                    run.bot,
+                    self.cfg.health_check.max_failures_before_rollback
+                );
+                rec.auto_rolled_back = true;
+                rec.rolled_back_from = Some(from.clone());
+                rec.rolled_back_to = Some(to.clone());
+                rec.add_triage_reason(format!("auto-rolled back {from} -> {to}"));
+            }
+            Ok(HealthEvent::CannotRollBack(e)) => log!(
+                "health",
+                "{} {} ({ch}): failure limit reached but no rollback: {e}",
+                run.bot,
+                run.version
+            ),
+            Err(e) => log!("health", "{}: cannot update health state: {e}", run.bot),
+        }
     }
 }
 

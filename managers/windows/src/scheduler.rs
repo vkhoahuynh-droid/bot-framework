@@ -192,16 +192,30 @@ pub fn daemon(mgr: &Manager, stop: &Arc<AtomicBool>, tick: Duration) {
         mgr.cfg.max_parallel_devices
     );
 
+    let reporting = AtomicBool::new(false);
     thread::scope(|s| {
         while !stop.load(Ordering::SeqCst) {
             let now_local = chrono::Local::now().naive_local();
+            let mut report_due = false;
             while let Ok((serial, bot)) = done_rx.try_recv() {
                 busy.remove(&serial);
                 pairs.entry((serial, bot)).or_default().last_end = Some(now_local);
+                report_due = true;
             }
             if Instant::now() >= next_poll {
                 mgr.sync(None);
                 next_poll = Instant::now() + poll;
+                report_due = true; // also retries reports that failed earlier
+            }
+            // Fix-loop reports go to GitHub off the scheduling thread, one pass at a time.
+            if report_due && mgr.cfg.fix_loop.enabled && !reporting.swap(true, Ordering::SeqCst) {
+                let reporting = &reporting;
+                s.spawn(move || {
+                    if let Err(e) = crate::triage::report_pending(mgr, false) {
+                        log!("triage", "report pass failed: {e}");
+                    }
+                    reporting.store(false, Ordering::SeqCst);
+                });
             }
             if Instant::now() >= next_discover {
                 match mgr.discover() {

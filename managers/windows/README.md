@@ -1,12 +1,13 @@
-# Windows bot manager (MVP)
+# Windows bot manager
 
-`bot-manager` runs bots built on the framework against Android devices over adb. It does four things:
+`bot-manager` runs bots built on the framework against Android devices over adb. It does five things:
 - Installs bots from GitHub Releases. Files are verified before a version goes live, the switch is atomic, and rollback is supported.
 - Finds devices and detects root on each one.
 - Runs bots under a watchdog, on several devices in parallel and on schedules.
-- Collects reports and self-recorded unknowns for the fix loop.
+- Collects reports and self-recorded unknowns.
+- Feeds the fix loop: it uploads diagnostic bundles, opens `bot-failure` issues, and gates new versions with a health check that rolls back automatically.
 
-It follows `protocols/bot-contract.md` (manifest schema 1, run protocol 1). This is Phase 2 of `docs/manager-plan.md`.
+It follows `protocols/bot-contract.md` (manifest schema 1, run protocol 1) and `protocols/fix-loop.md`. Phases 2 and 3 of `docs/manager-plan.md` built it.
 
 ## Build and test
 
@@ -16,7 +17,7 @@ cargo build --release          # target\release\bot-manager.exe
 cargo fmt --check; cargo clippy --all-targets -- -D warnings; cargo test
 ```
 
-Dependencies are `ureq` with `native-tls` (Windows SChannel, so no OpenSSL and no C toolchain), `serde`, `serde_json`, `sha2`, `chrono` and `ctrlc`. Tests need Windows: the fake bots are `.cmd` scripts.
+Dependencies are `ureq` with `native-tls` (Windows SChannel, so no OpenSSL and no C toolchain), `serde`, `serde_json`, `sha2`, `chrono` and `ctrlc`. The bundle `.zip` writer is built in, so it adds no dependency. Tests need Windows: the fake bots are `.cmd` scripts, and GitHub is played by an in-memory fake and a local HTTP stub.
 
 ## Configure
 
@@ -31,6 +32,28 @@ Copy `manager.example.json` to `manager.json` (gitignored) and edit it. Pass it 
 | `max_parallel_devices` | `4` | Devices running bots at the same time. |
 | `bots[]` | | `name`, `repo` (`owner/repo`), `channel` (`stable` or `beta`), `enabled`, `extra_args`, `persistent_data_dir`, `max_levels`, `input_mode`, `max_run_secs` (default 14400), `stall_timeout_secs` (default 600), `schedule`. |
 | `devices[]` | empty | `serial`, `auto_connect` (runs `adb connect` for `host:port`), `su`, `channel_override`, `allow_untested_version` (default `false`), `enabled`, `bots` (a subset). |
+| `fix_loop` | off | Reporting to the fix loop (all keys optional, below). |
+| `health_check` | on | Post-update health gate with automatic rollback (all keys optional, below). |
+
+`fix_loop` keys:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Report triaged runs after `run-once`, during `daemon`, and through `report-triage`. |
+| `diagnostics_repo` | bot repo | `owner/repo` whose draft release holds the bundles. Set it, so the token needs Contents: write only on this private repo and not on the bot repos. |
+| `draft_release_tag` | `diagnostics` | Tag of that draft release. It is created on first use. |
+| `issue_labels` | `["bot-failure"]` | Labels for new issues; missing ones are created. The first is the queue label used for dedup and by the fix-loop task. |
+| `dedup_window_secs` | `86400` | Per fingerprint: no second issue, and at most one occurrence comment, within this window. |
+| `max_bundle_bytes` | `10485760` | Bundle size cap (64 KiB to 1 GiB). |
+
+`health_check` keys:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Gate every newly installed version. |
+| `min_success_runs` | `1` | Clean runs before the version counts as healthy. |
+| `max_failures_before_rollback` | `2` | Failed runs in a row that roll back to `previous` and quarantine the version. |
+| `rollback_on_outcomes` | `error`, `bad_args`, `stuck`, `timeout` | Outcomes that count as a failure. Protocol violations always count. `timeout` counts only for a stall, or for a wall timeout with no level done. Leave out `device` and `cancelled`, so an unplugged phone never rolls a version back. |
 
 Notes:
 - **Device list.** With no `devices`, every online device is used. Once any device is listed, only the listed, enabled devices are used, so an unlisted phone plugged in by accident is never driven.
@@ -48,12 +71,16 @@ bot-manager sync [--bot fillwords]                 # install the newest release 
 bot-manager rollback fillwords [--channel beta]    # current <-> previous, after re-verifying previous
 bot-manager run-once [--bot fillwords] [--device 127.0.0.1:16480]
 bot-manager daemon                                 # poll releases + scheduled runs; Ctrl-C stops cleanly
-bot-manager status                                 # installed versions and recent runs
+bot-manager status                                 # installed versions, health, quarantine, recent runs
+bot-manager report-triage [--dry-run]              # bundles + bot-failure issues for unreported triage runs
+bot-manager unquarantine fillwords [1.1.0] [--channel beta]   # let sync install a rolled-back version again
 ```
+
+`report-triage --dry-run` sends and writes nothing and needs no token. It lists each pending run with its fingerprint and what would happen, including the bundle size and any truncated or omitted files. Without `--dry-run` it needs `fix_loop.enabled`.
 
 Exit codes:
 - `0`: success.
-- `1`: a sync failed, or a `run-once` run did not end `ok`.
+- `1`: a sync failed, a `run-once` run did not end `ok`, or a `report-triage` report failed (it is retried later).
 - `2`: a usage or config error.
 
 ## How it works
@@ -68,13 +95,17 @@ Exit codes:
 | `runner` | Starts the bot with the contract flags. It saves stdout to `events.jsonl` and parses it, and saves stderr to `stderr.log`. The watchdog has two limits: `max_run_secs` (wall clock) and `stall_timeout_secs` (no `started`, `level_done`, `ad_closed` or `unknown_recorded` event). On a limit it kills the whole process tree, and the outcome is `timeout`. Bots run in their own process group, so Ctrl-C reaches the manager, which then stops them. It also flags protocol violations: a missing `finished` event, a mismatched exit code, or non-JSON lines on stdout. |
 | `scheduler` | `run-once` runs one pass, and `daemon` keeps polling and scheduling. Within one device, bots run one at a time; across devices, up to `max_parallel_devices` run in parallel. On Ctrl-C the daemon stops scheduling and cancels running bots, which are recorded as `cancelled`. |
 | `collect` | Reads `report.json`. It copies `unknown/` and the `last_*.png` failure screens to `collected/unknowns/<bot>/<run_id>/`, along with an `index.json`, and appends a `RunRecord` to `collected/history.jsonl`. |
+| `store` (health) | After a sync installs a new version, the channel's `health` is `pending`. Each finished run of that version counts as clean, failed or neutral. The gate promotes the version to `healthy`, or after repeated failures rolls back to `previous` and adds the failed version to the channel's `quarantined` list, which `sync` skips. Both live in `state.json`, and Phase 2 state files still load. |
+| `bundle` | Builds a deterministic, stored `.zip` of one collected run with `record.json` and a `bundle.json` index. Files go in priority order under `max_bundle_bytes`: logs keep their tail, screens that do not fit are left out. The GitHub token, and anything shaped like a GitHub token in text, is scrubbed first. |
+| `triage` | Reports each unreported `needs_triage` run. It checks dedup by fingerprint (local `collected/reported.json` first, then open issues with the queue label). For a new failure it ensures the labels, uploads the bundle to the draft release and opens the issue with a metadata JSON block. A known one gets at most one occurrence comment per window, and an auto-rollback always gets one. Failed reports are retried. |
 
-`needs_triage` (input for the Phase 3 fix loop) is true for any of these:
+`needs_triage` (input for the fix loop) is true for any of these:
 - outcome `error`, `bad_args`, `stuck`, `spawn_error` or `unsupported_game`;
 - a stall timeout;
 - a wall timeout before any level was completed;
 - protocol violations;
-- an unknown reason this bot has never reported before.
+- an unknown reason this bot has never reported before;
+- an automatic rollback by the health gate (`auto_rolled_back`, `rolled_back_from`, `rolled_back_to` on the record).
 
 Triaged runs also get `report.json`, `events.jsonl` and `stderr.log` copied next to their evidence.
 
@@ -85,11 +116,13 @@ Data layout:
 <data_dir>/store/<bot>/versions/<version>/{bot.json, <exe>, <assets>}
 <data_dir>/runs/<bot>/<device>/<run_id>/{events.jsonl, stderr.log, report.json, unknown/...}   (last 30 kept)
 <data_dir>/persistent/<bot>/<device>/
-<data_dir>/collected/history.jsonl, known_unknown_reasons.json, unknowns/<bot>/<run_id>/
+<data_dir>/collected/history.jsonl, known_unknown_reasons.json, reported.json, unknowns/<bot>/<run_id>/
 ```
 
 ## Security
 
-- The token is read from the environment once and redacted from `Debug` output. It is never logged or written to disk, and it is sent only to the API host.
+- The token is read from the environment once and redacted from `Debug` output. It is never logged or written to disk, and it is sent only to the GitHub API host and its upload host (`uploads.github.com`). The redirect to release storage gets no token.
+- Token scopes are in `protocols/fix-loop.md`. Bot repos need Contents: read and Issues: write. Only the diagnostics repo needs Contents: write.
+- Bundles and issue text are scrubbed of the token. Bot-provided text in issues is sanitized: no mentions, HTML or code-fence breaks.
 - A manifest whose file names contain `/`, `\`, `..` or a drive letter is rejected before anything is downloaded.
 - Downloads are capped at the manifest size and hashed before they can run. A tampered or truncated file stops the sync, and the current version stays active.

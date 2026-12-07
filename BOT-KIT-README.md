@@ -28,7 +28,7 @@ Reusable, language-independent agent instructions and deterministic tooling for 
 - `AGENTS.md`, `EXECUTOR.md`, `ENGINEERING.md`: role router, sole-worker rules, and shared engineering standards.
 - `.codex/`, `.claude/`: client-specific model and single-worker caps (Antigravity uses native Orchestrator mode).
 - `.agents/skills/`: progressive-disclosure `SKILL.md` pointers for Antigravity/Codex (`android-rea`, `solver-verification`, `bot-maintenance`, `bot-migration`).
-- `protocols/`: 11 on-demand workflows (`modes.md`, `orchestration.md`, `validation.md`, `solver.md`, `android-rea.md`, `windows-host.md`, `bot-contract.md`, `context-lifecycle.md`, `migration.md`, `rtk.md`, plus `executor.md` compatibility pointer).
+- `protocols/`: 12 on-demand workflows (`modes.md`, `orchestration.md`, `validation.md`, `solver.md`, `android-rea.md`, `windows-host.md`, `bot-contract.md`, `fix-loop.md`, `context-lifecycle.md`, `migration.md`, `rtk.md`, plus `executor.md` compatibility pointer).
 - `context/`: templates, `INDEX.md`, `task-ledger.md`, `orchestration-state.json`, and role-owned checkpoints (`orchestrator-checkpoint.md`, `executor-checkpoint.md`).
 - `tools/bot-kit/`:
   - `install_kit.py`: non-destructive repo installer (`--dry-run`, `--with-rust-android-template` supported).
@@ -45,6 +45,8 @@ Reusable, language-independent agent instructions and deterministic tooling for 
 Bots that run under the Windows or Android bot manager follow `protocols/bot-contract.md`. Each release ships a `bot.json` manifest with the game package and supported `versionCode`s, the platforms (`windows-adb`, `android-local`; iOS is unsupported), the root requirement, one file per platform with SHA-256 checksums, companion assets such as the injector jar, and `minManagerVersion`. At run time a bot takes the standard CLI flags, writes JSON-line events to stdout and human logs to stderr, exits with a fixed code, and writes `report.json`. The Rust template implements all of this. See its README.
 
 The Windows manager lives in `managers/windows` (`bot-manager`, Rust). It installs bots from GitHub Releases, verifies them and keeps the previous version for rollback. It finds adb devices and their root, runs bots under a watchdog on several devices and on schedules, and collects `report.json` and `artifacts/unknown/`. See `managers/windows/README.md`. The kit installer does not copy it into bot repos.
+
+The fix loop (`protocols/fix-loop.md`) closes the circle. When a run needs triage, the manager uploads a size-capped, token-scrubbed diagnostic bundle to a draft release and opens a `bot-failure` issue, deduplicated by fingerprint. A T3 Code scheduled task (`docs/fix-loop-prompt.txt`) diagnoses the issue, opens a fix PR and publishes a **beta** pre-release only; the user promotes to stable. On the device side, a health check gates every newly installed version and rolls back automatically, quarantining the bad version, after repeated failures.
 
 ## Notes
 - **Optional external tools:** REA CLI (`protocols/android-rea.md`) and RTK (`protocols/rtk.md`) are not bundled; install them separately only if needed. Never register REA MCP.
