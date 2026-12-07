@@ -1,14 +1,15 @@
 {
   "schema": 1,
   "next_item_id": 10,
-  "items": [
+  "items": [],
+  "archived_items": [
     {
       "id": "EXP-001",
       "tag": "root-namespace",
       "count": 1,
       "summary": "On KernelSU (\"Inherited\" mount namespace) plus Android 11+ app-data isolation, a root shell started from the manager app cannot see the game's /data/data; the bot exited bad_args. MuMu's su runs in the global namespace and hid the bug",
       "proposed_target": "protocols/android-rea.md",
-      "status": "open",
+      "status": "applied",
       "first_seen": "2026-12-07",
       "last_seen": "2026-12-07",
       "seen_in": [
@@ -17,8 +18,8 @@
       "notes": [
         "proposal: Document the KernelSU/Magisk mount-namespace trap in android-rea.md root section, and give the template's root exec a `nsenter -t 1 -m` fallback when a game path reads empty (append `2>/dev/null` so su wrappers that merge stderr do not look like data)"
       ],
-      "resolution_note": "",
-      "resolved_on": null
+      "resolution_note": "Documented KernelSU/Android 11+ mount-namespace trap in protocols/android-rea.md; added 2>/dev/null and nsenter -t 1 -m fallback to transport::DeviceTransport::root_read_file with unit tests",
+      "resolved_on": "2026-12-07"
     },
     {
       "id": "EXP-002",
@@ -26,7 +27,7 @@
       "count": 1,
       "summary": "The fixed luminance board detector (frame lum<75, tile >105) read a 3x3 board as 4x4 and a 5x5 as 6x6 on maroon/purple pages on a 20:9 phone; each patch fixed one theme and broke on the next",
       "proposed_target": "templates/rust-android-driver/src/vision.rs",
-      "status": "open",
+      "status": "applied",
       "first_seen": "2026-12-07",
       "last_seen": "2026-12-07",
       "seen_in": [
@@ -35,8 +36,8 @@
       "notes": [
         "proposal: Port the measured grid detector (edge-sampled page colour, frame mode and spread, per-axis fit tied by square tiles, bottom-anchored rows, \"not confident\" result) into the driver template as a generic `measure_grid`"
       ],
-      "resolution_note": "",
-      "resolved_on": null
+      "resolution_note": "Added theme- and resolution-independent measure_grid + MeasuredGrid to templates/rust-android-driver/src/vision.rs with unit tests across themes, tall phones, non-square boards, and non-board screens",
+      "resolved_on": "2026-12-07"
     },
     {
       "id": "EXP-003",
@@ -80,7 +81,7 @@
       "count": 1,
       "summary": "Ad handling waited 30+ s although the skip appears at about 5 s. A spot tapped twice was blocked for the whole ad, so the next carousel ad's skip (same place) was never tapped, and big banner text matched the skip glyph. The template ad.rs has none of these fixes",
       "proposed_target": "templates/rust-android-driver/src/ad.rs",
-      "status": "open",
+      "status": "applied",
       "first_seen": "2026-12-07",
       "last_seen": "2026-12-07",
       "seen_in": [
@@ -89,8 +90,8 @@
       "notes": [
         "proposal: Template ad.rs: Back escalation after a dead control or about 20 s, dead spots that expire after about 4 s, skip glyph only inside the screen edge and on a uniform patch"
       ],
-      "resolution_note": "",
-      "resolved_on": null
+      "resolution_note": "Updated templates/rust-android-driver/src/ad.rs (20s/dead-control Back escalation with cooldown and first-escalation frame capture, 4s expiring dead spots for carousels) and vision.rs (2% edge margin + clean_patch surround check for find_skip_glyph)",
+      "resolved_on": "2026-12-07"
     },
     {
       "id": "EXP-006",
@@ -98,7 +99,7 @@
       "count": 1,
       "summary": "The bot tapped a $2.99 starter-pack price button and opened Google Play billing, then looped on it",
       "proposed_target": "templates/rust-android-driver/src/ad.rs",
-      "status": "open",
+      "status": "applied",
       "first_seen": "2026-12-07",
       "last_seen": "2026-12-07",
       "seen_in": [
@@ -107,8 +108,8 @@
       "notes": [
         "proposal: Template: classify billing activities as hostile (Back, never tap, record the opening spot, replace later taps near it with Back) and prefer a popup's shape-detected close X over its price button"
       ],
-      "resolution_note": "",
-      "resolved_on": null
+      "resolution_note": "Added is_billing_component hostile handling (immediate Back, never tap) and PurchaseGuard/PopupAction (prefer close X, replace blamed spots with Back) to templates/rust-android-driver/src/ad.rs with unit tests",
+      "resolved_on": "2026-12-07"
     },
     {
       "id": "EXP-007",
@@ -134,7 +135,7 @@
       "count": 1,
       "summary": "A `took < 2s` assertion passed locally in release but failed the release workflow, which runs `cargo test` in debug; the beta.6 tag had to be moved",
       "proposed_target": "protocols/validation.md",
-      "status": "open",
+      "status": "applied",
       "first_seen": "2026-12-07",
       "last_seen": "2026-12-07",
       "seen_in": [
@@ -143,8 +144,8 @@
       "notes": [
         "proposal: validation.md: tests run in debug on CI, so performance assertions must be release-only (`cfg!(debug_assertions)`) or have debug-sized budgets; run `cargo test --locked` in debug locally before tagging"
       ],
-      "resolution_note": "",
-      "resolved_on": null
+      "resolution_note": "Documented debug CI test timing (gate tight assertions with !cfg!(debug_assertions), run cargo test --locked in debug locally before tagging) in protocols/validation.md",
+      "resolved_on": "2026-12-07"
     },
     {
       "id": "EXP-009",
@@ -152,7 +153,7 @@
       "count": 1,
       "summary": "PowerShell 5.1: a commit message with quotes broke `git commit -m`, and the chained command still pushed a release tag on the previous commit. `Get-Content -Raw | Set-Content -Encoding utf8` turned UTF-8 source into mojibake and added a BOM",
       "proposed_target": "protocols/windows-host.md",
-      "status": "open",
+      "status": "applied",
       "first_seen": "2026-12-07",
       "last_seen": "2026-12-07",
       "seen_in": [
@@ -161,11 +162,10 @@
       "notes": [
         "proposal: windows-host.md: commit messages via `git commit -F <file>`; guard each chained release step with `if ($?)`; never rewrite source with Get-Content/Set-Content (use the Edit tool or [IO.File] with UTF8Encoding($false))"
       ],
-      "resolution_note": "",
-      "resolved_on": null
+      "resolution_note": "Documented PowerShell 5.1 git commit -F, if (True) chaining guards, and avoiding Get-Content/Set-Content on UTF-8 source in protocols/windows-host.md",
+      "resolved_on": "2026-12-07"
     }
   ],
-  "archived_items": [],
   "sessions": [
     {
       "date": "2026-12-07",

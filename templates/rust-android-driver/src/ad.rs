@@ -144,14 +144,22 @@ pub struct AdConfig {
     /// Reveal taps on a blank edge (some end cards show controls only after a touch).
     pub reveal_after_ms: u64,
     pub reveal_every_ms: u64,
-    /// Start pressing Back (bounded) after this long without a control.
+    /// Start pressing Back (bounded) after this long without exiting the ad.
     pub back_after_ms: u64,
+    /// Minimum gap between Back escalations so Back is not spammed every poll.
+    pub back_cooldown_ms: u64,
     pub max_back_presses: usize,
+    /// Tapping the same spot this many times without leaving the ad marks it dead and
+    /// escalates to Back.
+    pub max_taps_per_spot: usize,
+    /// Dead spots expire after this long so carousel ads ("Ad 1 of 2" -> "Ad 2 of 2")
+    /// that reuse the same skip position ~5 s later can still be tapped.
+    pub dead_spot_ttl_ms: u64,
     /// Human reaction delay before tapping a found control.
     pub react_ms: (u64, u64),
     /// Poll interval while waiting for a control.
     pub poll_ms: u64,
-    /// Blacklist radius around a spot that caused a redirect, at 540 px frame width.
+    /// Blacklist radius around a spot that caused a redirect or went dead, at 540 px width.
     pub blacklist_radius_px: i32,
 }
 
@@ -162,11 +170,95 @@ impl Default for AdConfig {
             redirect_blame_ms: 5_000,
             reveal_after_ms: 3_000,
             reveal_every_ms: 6_000,
-            back_after_ms: 90_000,
+            back_after_ms: 20_000,
+            back_cooldown_ms: 10_000,
             max_back_presses: 3,
+            max_taps_per_spot: 2,
+            dead_spot_ttl_ms: 4_000,
             react_ms: (300, 800),
             poll_ms: 1_500,
             blacklist_radius_px: 30,
+        }
+    }
+}
+
+/// True when an Android `pkg/activity` (or activity name) looks like an in-app purchase /
+/// Play Billing screen. Billing screens are hostile: press Back, never tap inside them.
+pub fn is_billing_component(component: &str) -> bool {
+    let lower = component.to_ascii_lowercase();
+    if lower.contains("billing") {
+        return true;
+    }
+    lower.contains("finsky")
+        && (lower.contains("purchase") || lower.contains("iab") || lower.contains("payments"))
+}
+
+/// Action chosen by [`PurchaseGuard::choose_popup_dismiss`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupAction {
+    Tap(i32, i32),
+    Back,
+}
+
+/// Session-wide guard against accidentally tapping IAP price buttons (e.g. a $2.99
+/// starter-pack button placed where a "Continue" button usually sits).
+#[derive(Debug, Default, Clone)]
+pub struct PurchaseGuard {
+    /// `(x, y, frame_width)` of spots whose tap opened a billing activity.
+    blocked: Vec<(i32, i32, u32)>,
+    last_tap: Option<(i32, i32, u32, u64)>,
+}
+
+impl PurchaseGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a game-screen tap so it can be blamed if a billing activity opens next.
+    pub fn record_tap(&mut self, x: i32, y: i32, frame_width: u32, now_ms: u64) {
+        self.last_tap = Some((x, y, frame_width.max(1), now_ms));
+    }
+
+    /// Call when `is_billing_component` triggers. Blames the recent tap (within `blame_ms`)
+    /// so future taps near that spot are replaced with Back.
+    pub fn on_billing_detected(&mut self, now_ms: u64, blame_ms: u64) -> Option<(i32, i32)> {
+        let (x, y, w, at) = self.last_tap.take()?;
+        if now_ms.saturating_sub(at) <= blame_ms {
+            self.blocked.push((x, y, w));
+            return Some((x, y));
+        }
+        None
+    }
+
+    /// True if `(x, y)` sits near a spot previously blamed for opening a billing screen.
+    pub fn is_blocked(&self, x: i32, y: i32, frame_width: u32, radius_at_540: i32) -> bool {
+        let fw = frame_width.max(1) as f32;
+        let radius = (radius_at_540 as f32 * fw / 540.0).round() as i32;
+        self.blocked.iter().any(|&(bx, by, bw)| {
+            let scale = fw / bw.max(1) as f32;
+            let sx = (bx as f32 * scale).round() as i32;
+            let sy = (by as f32 * scale).round() as i32;
+            (sx - x).abs() <= radius && (sy - y).abs() <= radius
+        })
+    }
+
+    /// Dismisses a popup safely: prefers a shape-detected close "X" over a fallback button
+    /// (which may be a price button), and replaces any blocked spot with `Back`.
+    pub fn choose_popup_dismiss(
+        &self,
+        img: &RgbImage,
+        fallback_tap: (i32, i32),
+        radius_at_540: i32,
+    ) -> PopupAction {
+        if let Some((x, y, _)) = find_close_x(img) {
+            if !self.is_blocked(x, y, img.width, radius_at_540) {
+                return PopupAction::Tap(x, y);
+            }
+        }
+        if self.is_blocked(fallback_tap.0, fallback_tap.1, img.width, radius_at_540) {
+            PopupAction::Back
+        } else {
+            PopupAction::Tap(fallback_tap.0, fallback_tap.1)
         }
     }
 }
@@ -197,14 +289,19 @@ pub fn handle_ad_focus<D: AdDevice>(
     let started = dev.now_ms();
     let mut handled = false;
     let mut back_presses = 0usize;
+    let mut last_back_ms: Option<u64> = None;
+    let mut escalation_recorded = false;
     let mut store_returns = 0usize;
     let mut last_reveal: Option<u64> = None;
     let mut last_tap: Option<LastTap> = None;
+    let mut last_control_spot: Option<((i32, i32), usize)> = None;
     let mut bad_spots: Vec<(i32, i32)> = Vec::new();
+    let mut dead_spots: Vec<((i32, i32), u64)> = Vec::new();
     let mut reveal_allowed = true;
     loop {
         let now = dev.now_ms();
         let elapsed = now.saturating_sub(started);
+        dead_spots.retain(|&(_, until)| now < until);
         match dev.focus()? {
             Focus::Game | Focus::Unknown => {
                 if !handled {
@@ -231,6 +328,12 @@ pub fn handle_ad_focus<D: AdDevice>(
                         );
                     }
                 }
+                if is_billing_component(&component) {
+                    eprintln!("[ad] hostile billing screen {component}; pressing Back");
+                    dev.back()?;
+                    dev.sleep_ms(1_500);
+                    continue;
+                }
                 store_returns += 1;
                 if store_returns.is_multiple_of(3) {
                     eprintln!("[ad] still in {component}; pressing Back");
@@ -246,6 +349,17 @@ pub fn handle_ad_focus<D: AdDevice>(
                     eprintln!("[ad] {activity} on screen; waiting for its close control");
                 }
                 handled = true;
+                if is_billing_component(&activity) {
+                    if let Some(tap) = last_tap.take() {
+                        if now.saturating_sub(tap.at_ms) <= cfg.redirect_blame_ms && !tap.reveal {
+                            bad_spots.push(tap.spot);
+                        }
+                    }
+                    eprintln!("[ad] hostile billing activity {activity}; pressing Back");
+                    dev.back()?;
+                    dev.sleep_ms(1_500);
+                    continue;
+                }
                 let img = dev.capture()?;
                 if elapsed > cfg.timeout_ms {
                     eprintln!(
@@ -261,10 +375,12 @@ pub fn handle_ad_focus<D: AdDevice>(
                     });
                 }
                 let radius = (cfg.blacklist_radius_px as f32 * img.width as f32 / 540.0) as i32;
-                let near_bad = |x: i32, y: i32| {
-                    bad_spots
-                        .iter()
-                        .any(|&(bx, by)| (bx - x).abs() < radius && (by - y).abs() < radius)
+                let near_spot = |a: (i32, i32), b: (i32, i32)| {
+                    (a.0 - b.0).abs() < radius && (a.1 - b.1).abs() < radius
+                };
+                let blocked = |x: i32, y: i32| {
+                    bad_spots.iter().any(|&s| near_spot(s, (x, y)))
+                        || dead_spots.iter().any(|&(s, _)| near_spot(s, (x, y)))
                 };
                 let button = [
                     find_close_x(&img).map(|(x, y, _)| (x, y, "close X")),
@@ -273,22 +389,63 @@ pub fn handle_ad_focus<D: AdDevice>(
                 ]
                 .into_iter()
                 .flatten()
-                .find(|&(x, y, _)| !near_bad(x, y));
+                .find(|&(x, y, _)| !blocked(x, y));
+
+                let mut dead_control_hit = false;
                 if let Some((x, y, kind)) = button {
-                    // A person notices the control and reaches for it (before it fades).
-                    dev.sleep_ms(rng.range_u64(cfg.react_ms.0, cfg.react_ms.1));
-                    let (tx, ty) = jitter_tap(x, y, 3, rng);
+                    let count = match last_control_spot {
+                        Some((prev, n)) if near_spot(prev, (x, y)) => n + 1,
+                        _ => 1,
+                    };
+                    if count > cfg.max_taps_per_spot {
+                        // Already tapped max_taps_per_spot times with no effect: mark dead
+                        // temporarily (expires for carousels) and escalate to Back.
+                        eprintln!(
+                            "[ad] {kind} at ({x}, {y}) had no effect after {} taps; marking dead for {}s",
+                            cfg.max_taps_per_spot,
+                            cfg.dead_spot_ttl_ms / 1000
+                        );
+                        dead_spots.push(((x, y), now + cfg.dead_spot_ttl_ms));
+                        last_control_spot = None;
+                        dead_control_hit = true;
+                    } else {
+                        last_control_spot = Some(((x, y), count));
+                        // A person notices the control and reaches for it (before it fades).
+                        dev.sleep_ms(rng.range_u64(cfg.react_ms.0, cfg.react_ms.1));
+                        let (tx, ty) = jitter_tap(x, y, 3, rng);
+                        eprintln!(
+                            "[ad] tapping {kind} at ({tx}, {ty}) after {}s",
+                            elapsed / 1000
+                        );
+                        dev.tap(tx, ty)?;
+                        last_tap = Some(LastTap {
+                            spot: (x, y),
+                            at_ms: dev.now_ms(),
+                            reveal: false,
+                        });
+                        dev.sleep_ms(1_500);
+                        continue;
+                    }
+                }
+                let back_ready = back_presses < cfg.max_back_presses
+                    && last_back_ms.is_none_or(|t| now.saturating_sub(t) >= cfg.back_cooldown_ms);
+                if back_ready && (dead_control_hit || elapsed >= cfg.back_after_ms) {
+                    if !escalation_recorded {
+                        escalation_recorded = true;
+                        let detail = format!(
+                            "activity={activity} waited={}s dead_control={dead_control_hit}",
+                            elapsed / 1000
+                        );
+                        dev.record_unknown(&img, "ad_escalation", &detail);
+                    }
+                    back_presses += 1;
+                    last_back_ms = Some(now);
                     eprintln!(
-                        "[ad] tapping {kind} at ({tx}, {ty}) after {}s",
+                        "[ad] escalating to Back (#{back_presses}) after {}s",
                         elapsed / 1000
                     );
-                    dev.tap(tx, ty)?;
-                    last_tap = Some(LastTap {
-                        spot: (x, y),
-                        at_ms: dev.now_ms(),
-                        reveal: false,
-                    });
-                    dev.sleep_ms(1_500);
+                    dev.back()?;
+                    dev.sleep_ms(cfg.poll_ms);
                     continue;
                 }
                 let reveal_due =
@@ -307,10 +464,6 @@ pub fn handle_ad_focus<D: AdDevice>(
                     });
                     dev.sleep_ms(400);
                     continue;
-                }
-                if elapsed > cfg.back_after_ms && back_presses < cfg.max_back_presses {
-                    back_presses += 1;
-                    dev.back()?;
                 }
                 dev.sleep_ms(cfg.poll_ms);
             }
@@ -441,7 +594,13 @@ mod tests {
         let cfg = AdConfig::default();
         let out = handle_ad_focus(&mut dev, &cfg, &mut SeededRng::new(4));
         assert!(matches!(out, Ok(AdOutcome::GaveUp { elapsed_ms }) if elapsed_ms > cfg.timeout_ms));
-        assert_eq!(dev.recorded, vec!["ad_without_known_control".to_string()]);
+        assert_eq!(
+            dev.recorded,
+            vec![
+                "ad_escalation".to_string(),
+                "ad_without_known_control".to_string(),
+            ]
+        );
         // Reveal taps hit the left edge only.
         assert!(
             dev.taps.len() >= 10 && dev.taps.iter().all(|&(x, _)| x <= 15),
@@ -449,6 +608,78 @@ mod tests {
             dev.taps
         );
         assert_eq!(dev.backs, cfg.max_back_presses + 1);
+    }
+
+    #[test]
+    fn dead_control_escalates_to_back_and_expires_for_carousel() {
+        let mut frame = RgbImage::new(540, 960, WHITE);
+        draw_x(&mut frame, 500, 50, 10);
+        // Control stays unresponsive for 2 taps -> 3rd loop marks dead + presses Back + saves
+        // escalation frame; after dead_spot_ttl_ms (~4 s), the carousel's next skip at the
+        // same spot is tapped again and closes the ad.
+        let mut dev = Mock::new(
+            vec![ad(), ad(), ad(), ad(), ad(), ad(), Focus::Game],
+            vec![frame],
+        );
+        let cfg = AdConfig {
+            reveal_after_ms: 60_000, // isolate dead-spot expiry without reveal taps
+            ..AdConfig::default()
+        };
+        let out = handle_ad_focus(&mut dev, &cfg, &mut SeededRng::new(5));
+        assert!(matches!(out, Ok(AdOutcome::Closed { .. })), "{out:?}");
+        assert_eq!(dev.backs, 1);
+        assert_eq!(dev.recorded, vec!["ad_escalation".to_string()]);
+        // Two initial taps + one tap after the dead spot expired.
+        assert_eq!(dev.taps.len(), 3, "{:?}", dev.taps);
+        assert!(dev.taps.iter().all(|&p| near(p, 500, 50)));
+    }
+
+    #[test]
+    fn billing_activity_is_hostile_and_purchase_guard_replaces_spot_with_back() {
+        assert!(is_billing_component(
+            "com.android.vending/com.google.android.finsky.billing.lightpurchase.IabV3Activity"
+        ));
+        assert!(is_billing_component(
+            "com.android.billingclient.api.ProxyBillingActivity"
+        ));
+        assert!(!is_billing_component(
+            "com.android.vending/.AssetBrowserActivity"
+        ));
+
+        // Billing screen in handle_ad_focus gets Back immediately, never return_to_game or tap.
+        let billing = Focus::External(
+            "com.android.vending/com.google.android.finsky.billing.lightpurchase.IabV3Activity"
+                .into(),
+        );
+        let mut dev = Mock::new(
+            vec![billing, Focus::Game],
+            vec![RgbImage::new(540, 960, WHITE)],
+        );
+        let out = handle_ad_focus(&mut dev, &AdConfig::default(), &mut SeededRng::new(6));
+        assert!(matches!(out, Ok(AdOutcome::Closed { .. })), "{out:?}");
+        assert_eq!(dev.backs, 1);
+        assert_eq!(dev.returns, 0);
+        assert!(dev.taps.is_empty());
+
+        // PurchaseGuard prefers close X over fallback price button, and replaces blamed spots
+        // with Back.
+        let mut guard = PurchaseGuard::new();
+        guard.record_tap(270, 720, 540, 1_000);
+        assert_eq!(guard.on_billing_detected(2_500, 5_000), Some((270, 720)));
+        assert!(guard.is_blocked(275, 722, 540, 30));
+
+        let plain = RgbImage::new(540, 960, WHITE);
+        assert_eq!(
+            guard.choose_popup_dismiss(&plain, (272, 718), 30),
+            PopupAction::Back
+        );
+
+        let mut with_x = RgbImage::new(540, 960, WHITE);
+        draw_x(&mut with_x, 500, 50, 10);
+        assert!(matches!(
+            guard.choose_popup_dismiss(&with_x, (272, 718), 30),
+            PopupAction::Tap(x, y) if (x - 500).abs() <= 2 && (y - 50).abs() <= 2
+        ));
     }
 
     const AD_FOCUS: &str = "  mFocusedApp=ActivityRecord{495 u0 com.example.game/com.applovin.adview.AppLovinFullscreenActivity t19}";
@@ -512,9 +743,10 @@ mod tests {
         let out = handle_ad_focus(&mut ad, &AdConfig::default(), &mut SeededRng::new(4));
         assert!(matches!(out, Ok(AdOutcome::GaveUp { .. })), "{out:?}");
         let recorded = rec.take_recorded();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].reason, "ad_without_known_control");
-        assert_eq!(std::fs::read(&recorded[0].path).ok().as_deref(), Some(PNG));
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].reason, "ad_escalation");
+        assert_eq!(recorded[1].reason, "ad_without_known_control");
+        assert_eq!(std::fs::read(&recorded[1].path).ok().as_deref(), Some(PNG));
         assert!(device
             .transport
             .calls()

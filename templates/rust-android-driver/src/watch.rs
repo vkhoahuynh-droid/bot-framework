@@ -258,7 +258,7 @@ mod tests {
         assert_eq!(
             mock.calls(),
             [
-                "exec_out:su -c 'cat /data/data/p/files/frc.json'",
+                "exec_out:su -c 'cat /data/data/p/files/frc.json 2>/dev/null'",
                 "exec_out:cat /sdcard/x.json",
             ]
         );

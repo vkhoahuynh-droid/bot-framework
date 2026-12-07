@@ -239,8 +239,23 @@ pub trait DeviceTransport {
     }
 
     /// Reads a device file as root (e.g. `/data/data/<pkg>/files/...`).
+    ///
+    /// Redirects stderr (`2>/dev/null`) so `su` wrappers that merge stderr into stdout do
+    /// not look like file data. When the first read fails or returns empty (e.g. KernelSU's
+    /// "Inherited" mount namespace + Android 11+ app-data isolation hiding `/data/data/`),
+    /// retries in PID 1's global mount namespace via `nsenter -t 1 -m --`.
     fn root_read_file(&self, root: &RootShell, remote: &str) -> Result<Vec<u8>, TransportError> {
-        self.exec_out(&root.wrap(&format!("cat {}", shell_quote(remote))))
+        let cat_cmd = format!("cat {} 2>/dev/null", shell_quote(remote));
+        match self.exec_out(&root.wrap(&cat_cmd)) {
+            Ok(bytes) if !bytes.is_empty() => Ok(bytes),
+            first => {
+                let ns_cmd = format!("nsenter -t 1 -m -- {cat_cmd}");
+                match self.exec_out(&root.wrap(&ns_cmd)) {
+                    Ok(bytes) => Ok(bytes),
+                    Err(_) => first,
+                }
+            }
+        }
     }
 
     /// Current focus classified against the game's package and activities.
@@ -777,9 +792,51 @@ mod tests {
                 "shell:dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
                 "shell:monkey -p com.example.game -c android.intent.category.LAUNCHER 1",
                 "shell:input keyevent 4",
-                "exec_out:su -c 'cat '\"'\"'/data/data/x/files/frc a.json'\"'\"''",
+                "exec_out:su -c 'cat '\"'\"'/data/data/x/files/frc a.json'\"'\"' 2>/dev/null'",
             ]
         );
+    }
+
+    #[test]
+    fn root_read_file_falls_back_to_nsenter_on_empty_or_error() {
+        let root = RootShell {
+            su: Some("su".into()),
+        };
+        let path = "/data/data/com.example.game/shared_prefs/p.xml";
+
+        // Error in inherited namespace -> retries via nsenter -t 1 -m.
+        let t_err = MockTransport::new()
+            .text("nsenter -t 1 -m --", "<map/>")
+            .on("cat ", vec![Err(1)]);
+        assert_eq!(
+            t_err.root_read_file(&root, path).ok(),
+            Some(b"<map/>".to_vec())
+        );
+        assert_eq!(
+            t_err.calls(),
+            [
+                "exec_out:su -c 'cat /data/data/com.example.game/shared_prefs/p.xml 2>/dev/null'",
+                "exec_out:su -c 'nsenter -t 1 -m -- cat /data/data/com.example.game/shared_prefs/p.xml 2>/dev/null'",
+            ]
+        );
+
+        // Empty output in inherited namespace -> retries via nsenter -t 1 -m.
+        let t_empty = MockTransport::new()
+            .text("nsenter -t 1 -m --", "<map/>")
+            .text("cat ", "");
+        assert_eq!(
+            t_empty.root_read_file(&root, path).ok(),
+            Some(b"<map/>".to_vec())
+        );
+        assert_eq!(t_empty.calls().len(), 2);
+
+        // Non-empty first read does not invoke nsenter.
+        let t_ok = MockTransport::new().text("cat ", "<map/>");
+        assert_eq!(
+            t_ok.root_read_file(&root, path).ok(),
+            Some(b"<map/>".to_vec())
+        );
+        assert_eq!(t_ok.calls().len(), 1);
     }
 
     #[test]

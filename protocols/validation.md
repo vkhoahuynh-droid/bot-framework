@@ -35,6 +35,7 @@ Also run applicable documentation tests (`cargo test --workspace --doc` where su
 - Fix compiler diagnostics and Clippy warnings at their root cause. Do not add `#[allow(...)]`, lint overrides or compiler flags to hide failures. Do not introduce `unwrap()`, `expect()` or intentional panics in production code as error handling; use proper propagation or explicit handling. Do not rewrite legitimate existing test assertions just to eliminate panics.
 - Preserve existing justified lint configuration; disclose relevant exceptions or pre-existing out-of-scope warnings rather than claiming a clean unrestricted run.
 - Check ownership, borrowing, lifetimes, concurrency, unsafe invariants and error propagation as applicable.
+- **CI runs tests in debug:** Release workflows run `cargo test` in debug mode (unoptimized), where solver/vision code is much slower than `--release`. Gate tight wall-clock timing assertions behind `if !cfg!(debug_assertions)` (or use debug-sized budgets), and run `cargo test --locked` in debug locally before tagging a release.
 
 ## Other stacks (examples, not mandatory installations)
 
