@@ -6,4 +6,6 @@ Prioritize solver correctness, reliability, stability, minimal code complexity, 
 
 Perform all applicable validation, including mandatory Clippy for Rust. Recover raw diagnostics when necessary. Never sacrifice correctness or testing coverage to reduce token consumption.
 
+After a substantive session (new bot, migration, full maintenance with real framework friction), capture an experience entry per protocols/framework-improvement.md (tools/bot-kit/experience.py); skip trivial tweaks and Audit mode.
+
 Use the two-role policy in AGENTS.md: the main orchestrator delegates to one persistent executor only, reusing its native ID when supported. In Antigravity use native Orchestrator mode without custom subagents. No extra agents or nested delegation.

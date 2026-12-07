@@ -7,12 +7,13 @@ Select and load only the section matching the authorized task. Combine with `val
 - Choose the smallest coherent implementation using existing conventions and standard libraries; justify new dependencies. Keep config and secrets separate.
 - Preserve public contracts, storage compatibility, and working behavior; implement only the requested feature (no speculative extensions).
 - Make state ownership, error handling, resource lifetimes, and termination explicit; validate boundaries. Implement in reviewable steps with tests for expected behavior, failures, and boundaries. Clarify material unknowns rather than inventing behavior.
+- After a substantive session (e.g. a new bot), optionally capture an experience entry per `framework-improvement.md`.
 
 ## Audit (read-only unless another mode authorizes edits)
 - Establish intended behavior from requirements, tests, code, and logs. Map entry points, trust boundaries, state owners, data flows, and lifecycle; cover all major components for full audits and report coverage gaps.
 - Check for logic errors, regressions, invalid assumptions, broken I/O, boundary cases, stale/corrupted state, races, deadlocks, infinite loops, invalid caches, retry failures, resource leaks, unsafe practices, broken integrations, duplicates, and dead complexity.
 - Run only safe, non-mutating diagnostics; note checks that cannot safely run.
-- Trace issues to root causes; separate confirmed defects from suspected issues and improvements with file/symbol refs, reproduction/evidence, expected vs actual, impact, proposed repair, and priority. Do not edit files or notes in audit-only mode.
+- Trace issues to root causes; separate confirmed defects from suspected issues and improvements with file/symbol refs, reproduction/evidence, expected vs actual, impact, proposed repair, and priority. Do not edit files or notes in audit-only mode, including experience entries.
 
 ## Root-cause repair
 1. Reproduce or establish credible defect evidence, expected behavior, and baseline checks.
@@ -47,3 +48,4 @@ Freeze new features unless requested; coordinates the modes above without duplic
 3. Run **Root-cause repair** for confirmed defects and **Stabilization** for reliability; apply `solver.md` when relevant.
 4. Run **Cleanup** for justified simplification and **Optimization** only for measured, scoped bottlenecks.
 5. Run targeted checks as fixes land, final `validation.md` checks, and inspect the final diff. Stop once scoped actionable findings are resolved or blocked; report fixes, tests, outcomes, remaining risks, and blockers.
+6. If the cycle hit real framework friction or produced reusable lessons, optionally capture an experience entry per `framework-improvement.md`.

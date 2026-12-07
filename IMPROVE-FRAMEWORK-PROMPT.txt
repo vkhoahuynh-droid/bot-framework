@@ -1,0 +1,7 @@
+Follow AGENTS.md and protocols/framework-improvement.md. This is a framework-improvement session in the Bot Framework template root.
+
+Look at history first: read experience/HISTORY.md, and the linked experience/entries/*.md for high-count and open items, before proposing any change. Run `python tools/bot-kit/experience.py prune --dry-run` and merge true duplicates with `experience.py merge`.
+
+Prioritize recurring friction (count > 1) and evidenced gaps; do not make speculative changes. For each chosen item, apply the smallest complete fix in protocols/, templates/ or tools/bot-kit/, and run all applicable checks from protocols/validation.md, including `python tools/bot-kit/check_config.py` and `python -m unittest discover -s tools/bot-kit/tests -v`.
+
+After a fix is validated, mark the item with `experience.py resolve <id> --status applied --note "<what changed>"` (or `--status wontfix --note "<why>"`), then run `experience.py prune`. Report the items addressed, the changes, the exact checks and their results, and the items left open with the reason.

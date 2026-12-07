@@ -32,6 +32,21 @@ class InstallKitTests(unittest.TestCase):
             self.assertNotIn('agent', cc)
             self.assertEqual(cc['env']['CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS'], '1')
 
+    def test_experience_ledger_stays_in_template_root(self):
+        self.assertTrue((install_kit.KIT_ROOT / 'experience/index.json').is_file())
+        self.assertTrue((install_kit.KIT_ROOT / 'IMPROVE-FRAMEWORK-PROMPT.txt').is_file())
+        self.assertNotIn('IMPROVE-FRAMEWORK-PROMPT.txt', install_kit.TOP_FILES)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res = install_kit.install(tmp, dry_run=False, run_check=True)
+            self.assertEqual(res['check_config_exit'], 0, res.get('check_config'))
+            self.assertTrue(res['check_config']['static_pass'])
+            self.assertFalse((root / 'experience').exists())
+            self.assertFalse((root / 'IMPROVE-FRAMEWORK-PROMPT.txt').exists())
+            self.assertTrue((root / 'protocols/framework-improvement.md').is_file())
+            self.assertTrue((root / 'tools/bot-kit/experience.py').is_file())
+            self.assertFalse(any('experience' in Path(p).parts for p in res['copied']))
+
     def test_opt_in_rust_android_template(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

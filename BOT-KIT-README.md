@@ -28,7 +28,7 @@ Reusable, language-independent agent instructions and deterministic tooling for 
 - `AGENTS.md`, `EXECUTOR.md`, `ENGINEERING.md`: role router, sole-worker rules, and shared engineering standards.
 - `.codex/`, `.claude/`: client-specific model and single-worker caps (Antigravity uses native Orchestrator mode).
 - `.agents/skills/`: progressive-disclosure `SKILL.md` pointers for Antigravity/Codex (`android-rea`, `solver-verification`, `bot-maintenance`, `bot-migration`).
-- `protocols/`: 12 on-demand workflows (`modes.md`, `orchestration.md`, `validation.md`, `solver.md`, `android-rea.md`, `windows-host.md`, `bot-contract.md`, `fix-loop.md`, `context-lifecycle.md`, `migration.md`, `rtk.md`, plus `executor.md` compatibility pointer).
+- `protocols/`: 13 on-demand workflows (`modes.md`, `orchestration.md`, `validation.md`, `solver.md`, `android-rea.md`, `windows-host.md`, `bot-contract.md`, `fix-loop.md`, `framework-improvement.md`, `context-lifecycle.md`, `migration.md`, `rtk.md`, plus `executor.md` compatibility pointer).
 - `context/`: templates, `INDEX.md`, `task-ledger.md`, `orchestration-state.json`, and role-owned checkpoints (`orchestrator-checkpoint.md`, `executor-checkpoint.md`).
 - `tools/bot-kit/`:
   - `install_kit.py`: non-destructive repo installer (`--dry-run`, `--with-rust-android-template` supported).
@@ -36,6 +36,7 @@ Reusable, language-independent agent instructions and deterministic tooling for 
   - `apk_recon.py`: read-only stdlib upfront APK recon helper (engine/ABI, plaintext vs. packed assets, UI dialog/popup symbols, game mechanic/feature symbols, bundled ad SDKs).
   - `game_cache.py`: deterministic SHA-256 inventory/snapshot helper for `data/app/game/` and `data/data/game/` (Python 3.9+).
   - `release_manifest.py`: zero-dependency release manifest tool. `build` finalizes a template `bot.json` from the files in `dist/` (version, file names, SHA-256, size, and `SHA256SUMS.txt`). `validate` checks a manifest against `protocols/bot-contract.md` (`--template` accepts placeholders; `--dist` verifies the files).
+  - `experience.py`: zero-dependency experience ledger (`init-entry`, `import`, `add-item`, `bump`, `merge`, `resolve`, `prune`, `list`, `render`) over `experience/index.json`; `--framework-root` points it at the Bot Framework checkout from a bot repo.
   - `run_check.py`: revision-linked validation runner with local log capture under `artifacts/validation/`.
   - `tests/`: helper unit tests (`python -m unittest discover -s tools/bot-kit/tests -v`).
 - `tools/mumu_env.py`: optional Windows MuMu Player 12 helper (`status`, `start`, `stop`, `adb`, `screenshot`, `root-check`, `su`, `packages`, `evdev-info`, `pull-apk`) for live emulator E2E testing.
@@ -49,6 +50,9 @@ The Windows manager lives in `managers/windows` (`bot-manager`, Rust). It instal
 The Android manager lives in `managers/android` (Kotlin app `com.botframework.manager`). It runs bots on the phone itself: as root through `su` (including MuMu's `mu_bak`), or at shell uid through Shizuku. It uses the same release, verify and rollback store, the same health gate and the same fix-loop bundles and issues, all from a foreground service with a scheduler. Downloaded binaries are staged to `/data/local/tmp/bot-manager/` because of Android 10+ W^X; binaries bundled in the APK run from `jniLibs`. Build it with `gradlew assembleDebug`. See `managers/android/README.md`. The kit installer does not copy it either.
 
 The fix loop (`protocols/fix-loop.md`) closes the circle. When a run needs triage, the manager uploads a size-capped, token-scrubbed diagnostic bundle to a draft release and opens a `bot-failure` issue, deduplicated by fingerprint. A T3 Code scheduled task (`docs/fix-loop-prompt.txt`) diagnoses the issue, opens a fix PR and publishes a **beta** pre-release only; the user promotes to stable. On the device side, a health check gates every newly installed version and rolls back automatically, quarantining the bad version, after repeated failures.
+
+## Experience history & framework improvement
+Substantive sessions (a new bot, a migration, a full maintenance cycle with real friction) end with a short experience entry (`protocols/framework-improvement.md`). Bot repos write `artifacts/experience-entry.md`, which `python tools/bot-kit/experience.py import artifacts/experience-entry.md --framework-root <path-to-bot-framework>` records in this repo's `experience/` ledger. Recurring items are bumped, not duplicated. `experience/HISTORY.md` ranks open friction by count, and `IMPROVE-FRAMEWORK-PROMPT.txt` runs an improvement session: read history first, fix evidenced and recurring items, then `resolve` and `prune` them into `experience/ARCHIVE.md`. `experience/` and that prompt stay in the template root; the installer does not copy them.
 
 ## Notes
 - **Optional external tools:** REA CLI (`protocols/android-rea.md`) and RTK (`protocols/rtk.md`) are not bundled; install them separately only if needed. Never register REA MCP.

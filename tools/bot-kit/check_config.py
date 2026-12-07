@@ -17,6 +17,7 @@ REQUIRED_FILES = (
     'protocols/orchestration.md',
     'protocols/context-lifecycle.md',
     'protocols/validation.md',
+    'protocols/framework-improvement.md',
     'context/INDEX.md',
     'context/orchestrator-checkpoint.md',
     'context/executor-checkpoint.md',
@@ -25,6 +26,45 @@ REQUIRED_FILES = (
     '.agents/skills/bot-maintenance/SKILL.md',
     '.agents/skills/bot-migration/SKILL.md',
 )
+# Template-root only (install_kit.py does not copy these into bot repos).
+TEMPLATE_ROOT_FILES = (
+    'experience/index.json',
+    'experience/HISTORY.md',
+    'experience/ARCHIVE.md',
+    'experience/TEMPLATE.md',
+)
+
+
+def is_template_root(root=ROOT):
+    return (root / 'experience').is_dir() or (root / 'managers').is_dir()
+
+
+def check_experience(issues, root=ROOT):
+    """In the template root, require the experience ledger and a valid schema-1 index."""
+    if not is_template_root(root):
+        return
+    missing = [f for f in TEMPLATE_ROOT_FILES if not (root / f).is_file()]
+    issues.extend(f'Missing template-root file: {f}' for f in missing)
+    if 'experience/index.json' in missing:
+        return
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import experience
+    finally:
+        sys.path.pop(0)
+    try:
+        data = json.loads((root / 'experience/index.json').read_text(encoding='utf-8'))
+    except ValueError as e:
+        issues.append(f'experience/index.json: invalid JSON: {e}')
+        return
+    problems = experience.validate_index(data)
+    issues.extend(f'experience/index.json: {p}' for p in problems)
+    if problems:
+        return
+    for name, render in (('HISTORY.md', experience.render_history), ('ARCHIVE.md', experience.render_archive)):
+        path = root / 'experience' / name
+        if path.is_file() and path.read_text(encoding='utf-8') != render(data):
+            issues.append(f'experience/{name} is stale; run python tools/bot-kit/experience.py render')
 
 
 def check_links(issues):
@@ -72,6 +112,7 @@ def main():
             if not (ROOT / req_file).is_file():
                 issues.append(f'Missing required file: {req_file}')
         check_links(issues)
+        check_experience(issues)
         for label, body in (('Codex executor', worker.get('developer_instructions', '')),
                             ('Claude executor', (ROOT / '.claude/agents/executor.md').read_text(encoding='utf-8'))):
             if not all(p in body for p in ('EXECUTOR.md', 'ENGINEERING.md')):
