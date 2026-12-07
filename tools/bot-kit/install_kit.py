@@ -3,9 +3,13 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bump_ad_closer  # noqa: E402
 
 KIT_ROOT = Path(__file__).resolve().parents[2]
 TOP_FILES = (
@@ -26,6 +30,37 @@ EXTRA_FILES = ('tools/mumu_env.py',)
 ENSURE_DIRS = ('artifacts', 'data/app/game', 'data/data/game')
 RUST_ANDROID_TEMPLATE_DIR = 'templates/rust-android-driver'
 IGNORE_FILES = ('.gitignore', '.ignore')
+AD_CLOSER_MANIFEST = 'modules/bot-ad-closer/Cargo.toml'
+AD_CLOSER_GIT = bump_ad_closer.DEFAULT_GIT
+
+
+def ad_closer_version(manifest=None):
+    """Return the [package] version of modules/bot-ad-closer, or None if the crate is absent."""
+    manifest = Path(manifest) if manifest else KIT_ROOT / AD_CLOSER_MANIFEST
+    if not manifest.is_file():
+        return None
+    section = None
+    for line in manifest.read_text(encoding='utf-8').splitlines():
+        header = re.match(r'\s*\[([^\]]+)\]', line)
+        if header:
+            section = header.group(1).strip()
+            continue
+        m = re.match(r'\s*version\s*=\s*"([^"]+)"', line)
+        if section == 'package' and m:
+            return m.group(1)
+    return None
+
+
+def ad_closer_spec(git=None, tag=None, path=None):
+    """Dependency spec for the copied template: local path, or pinned git + tag."""
+    if path:
+        return {'path': bump_ad_closer.normalize_path(path)}
+    if not tag:
+        version = ad_closer_version()
+        if not version:
+            raise FileNotFoundError(f'Cannot derive bot-ad-closer tag: {KIT_ROOT / AD_CLOSER_MANIFEST} missing')
+        tag = f'ad-closer-v{version}'
+    return {'git': git or AD_CLOSER_GIT, 'tag': tag}
 
 
 def is_ignored_artifact(path):
@@ -87,7 +122,29 @@ def copy_file(src, dst, overwrite, dry_run, actions):
     actions['copied'].append(str(dst))
 
 
-def install(target, dry_run=False, force_context=False, run_check=True, with_rust_android_template=False):
+def rewrite_ad_closer(src, dst, spec, dry_run, actions):
+    """Copy the template Cargo.toml with its bot-ad-closer dependency rewritten to spec."""
+    new_text, changes = bump_ad_closer.rewrite_text(src.read_text(encoding='utf-8'), spec)
+    if not changes:
+        raise ValueError(f'No inline bot-ad-closer dependency found in {src}')
+    if not dry_run:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with open(dst, 'w', encoding='utf-8', newline='') as fh:
+            fh.write(new_text)
+    actions['copied'].append(str(dst))
+    actions['rewritten'].extend({'file': str(dst), 'old': old, 'new': new} for old, new in changes)
+
+
+def install(
+    target,
+    dry_run=False,
+    force_context=False,
+    run_check=True,
+    with_rust_android_template=False,
+    ad_closer_git=None,
+    ad_closer_tag=None,
+    ad_closer_path=None,
+):
     """Install the kit into target repository non-destructively."""
     target = Path(target).resolve()
     if not target.is_dir():
@@ -101,7 +158,11 @@ def install(target, dry_run=False, force_context=False, run_check=True, with_rus
         'preserved': [],
         'created_dirs': [],
         'merged': {},
+        'rewritten': [],
     }
+    template_manifest = f'{RUST_ANDROID_TEMPLATE_DIR}/Cargo.toml'
+    template_lock = f'{RUST_ANDROID_TEMPLATE_DIR}/Cargo.lock'
+    ad_spec = ad_closer_spec(ad_closer_git, ad_closer_tag, ad_closer_path) if with_rust_android_template else None
 
     for name in TOP_FILES:
         src = KIT_ROOT / name
@@ -122,8 +183,15 @@ def install(target, dry_run=False, force_context=False, run_check=True, with_rus
         if not src_dir.is_dir():
             continue
         for src in sorted(src_dir.rglob('*')):
-            if src.is_file() and not is_ignored_artifact(src.relative_to(KIT_ROOT)):
-                copy_file(src, target / src.relative_to(KIT_ROOT), overwrite=True, dry_run=dry_run, actions=actions)
+            rel = src.relative_to(KIT_ROOT)
+            if not src.is_file() or is_ignored_artifact(rel):
+                continue
+            if rel.as_posix() == template_lock and 'git' in ad_spec:
+                continue  # the path-based lockfile would pin a stale source; let Cargo resolve the git dep
+            if rel.as_posix() == template_manifest:
+                rewrite_ad_closer(src, target / rel, ad_spec, dry_run, actions)
+                continue
+            copy_file(src, target / rel, overwrite=True, dry_run=dry_run, actions=actions)
 
     ctx_dir = KIT_ROOT / 'context'
     if ctx_dir.is_dir():
@@ -169,13 +237,21 @@ def main():
     parser.add_argument('--force-context', action='store_true', help='Overwrite existing context/ files.')
     parser.add_argument('--with-rust-android-template', action='store_true', help='Also copy templates/rust-android-driver/.')
     parser.add_argument('--no-check', action='store_true', help='Skip running check_config.py after install.')
+    parser.add_argument('--ad-closer-git', help=f'Git URL for bot-ad-closer (default: {AD_CLOSER_GIT}).')
+    parser.add_argument('--ad-closer-tag', help='Git tag for bot-ad-closer (default: ad-closer-v<modules/bot-ad-closer version>).')
+    parser.add_argument('--ad-closer-path', help='Use a local bot-ad-closer checkout instead of git (offline/local dev).')
     args = parser.parse_args()
+    if args.ad_closer_path and (args.ad_closer_git or args.ad_closer_tag):
+        parser.error('--ad-closer-path cannot be combined with --ad-closer-git/--ad-closer-tag')
     result = install(
         args.target,
         dry_run=args.dry_run,
         force_context=args.force_context,
         run_check=not args.no_check,
         with_rust_android_template=args.with_rust_android_template,
+        ad_closer_git=args.ad_closer_git,
+        ad_closer_tag=args.ad_closer_tag,
+        ad_closer_path=args.ad_closer_path,
     )
     print(json.dumps(result, indent=2))
     return 0 if result.get('check_config_exit', 0) == 0 else 1

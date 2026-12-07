@@ -28,10 +28,11 @@ Reusable, language-independent agent instructions and deterministic tooling for 
 - `AGENTS.md`, `EXECUTOR.md`, `ENGINEERING.md`: role router, sole-worker rules, and shared engineering standards.
 - `.codex/`, `.claude/`: client-specific model and single-worker caps (Antigravity uses native Orchestrator mode).
 - `.agents/skills/`: progressive-disclosure `SKILL.md` pointers for Antigravity/Codex (`android-rea`, `solver-verification`, `bot-maintenance`, `bot-migration`).
-- `protocols/`: 13 on-demand workflows (`modes.md`, `orchestration.md`, `validation.md`, `solver.md`, `android-rea.md`, `windows-host.md`, `bot-contract.md`, `fix-loop.md`, `framework-improvement.md`, `context-lifecycle.md`, `migration.md`, `rtk.md`, plus `executor.md` compatibility pointer).
+- `protocols/`: 15 on-demand workflows (`modes.md`, `orchestration.md`, `validation.md`, `solver.md`, `android-rea.md`, `windows-host.md`, `ios-host.md`, `bot-contract.md`, `fix-loop.md`, `ad-closer.md`, `framework-improvement.md`, `context-lifecycle.md`, `migration.md`, `rtk.md`, plus `executor.md` compatibility pointer).
 - `context/`: templates, `INDEX.md`, `task-ledger.md`, `orchestration-state.json`, and role-owned checkpoints (`orchestrator-checkpoint.md`, `executor-checkpoint.md`).
 - `tools/bot-kit/`:
-  - `install_kit.py`: non-destructive repo installer (`--dry-run`, `--with-rust-android-template` supported).
+  - `install_kit.py`: non-destructive repo installer (`--dry-run`, `--with-rust-android-template` supported; the template's `bot-ad-closer` dependency is pinned to `git` + tag `ad-closer-v<version>`, overridable with `--ad-closer-git`, `--ad-closer-tag` or `--ad-closer-path`).
+  - `bump_ad_closer.py`: rewrites the `bot-ad-closer` dependency in a bot repo's `Cargo.toml` files to a new `--tag`, `--rev` or local `--path` (`--dry-run`, `--validate` runs cargo check/clippy/test).
   - `check_config.py`: static config & cross-reference linter (`python tools/bot-kit/check_config.py`).
   - `apk_recon.py`: read-only stdlib upfront APK recon helper (engine/ABI, plaintext vs. packed assets, UI dialog/popup symbols, game mechanic/feature symbols, bundled ad SDKs).
   - `game_cache.py`: deterministic SHA-256 inventory/snapshot helper for `data/app/game/` and `data/data/game/` (Python 3.9+).
@@ -40,6 +41,7 @@ Reusable, language-independent agent instructions and deterministic tooling for 
   - `run_check.py`: revision-linked validation runner with local log capture under `artifacts/validation/`.
   - `tests/`: helper unit tests (`python -m unittest discover -s tools/bot-kit/tests -v`).
 - `tools/mumu_env.py`: optional Windows MuMu Player 12 helper (`status`, `start`, `stop`, `adb`, `screenshot`, `root-check`, `su`, `packages`, `evdev-info`, `pull-apk`) for live emulator E2E testing.
+- `modules/bot-ad-closer/`: zero-dependency, platform-neutral Rust ad closer (close/skip detectors, ad state machine, failure telemetry, fixture regression suite). Bots pin it by git tag `ad-closer-vX.Y.Z`; triage and patch rollout follow `protocols/ad-closer.md`. The installer does not copy it.
 - `templates/rust-android-driver/`: opt-in, zero-dependency, game-agnostic Rust starter crate. It contains the bot run protocol helpers (`contract`: standard CLI, JSON-line events, exit codes, `report.json`), the `DeviceTransport` trait with a `windows-adb` transport (adb from the PC) and an `android-local` transport (on-device `sh`, root `su` or Shizuku `rish`), the `auto` / `inject` / `root-evdev` / `adb` input driver over any transport, the persistent `app_process` injector (Java source and build scripts in `injector/`), focus classification and the ad handler, ad-control detectors, `artifacts/unknown/` self-recording, the root read-only heap-scan data oracle, and a seeded humanizer with timed gestures.
 
 ## Bot managers

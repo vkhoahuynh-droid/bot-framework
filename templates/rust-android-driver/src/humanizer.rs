@@ -46,6 +46,18 @@ impl SeededRng {
     }
 }
 
+/// Lets `bot_ad_closer::handle_ad_focus` draw reaction delays and tap jitter from the
+/// bot's own seeded generator (same SplitMix64 sequence as `bot_ad_closer::SplitMixRng`).
+impl bot_ad_closer::AdRng for SeededRng {
+    fn range_u64(&mut self, low: u64, high_inclusive: u64) -> u64 {
+        SeededRng::range_u64(self, low, high_inclusive)
+    }
+
+    fn range_i32(&mut self, low: i32, high_inclusive: i32) -> i32 {
+        SeededRng::range_i32(self, low, high_inclusive)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HumanizerConfig {
     pub seed: u64,

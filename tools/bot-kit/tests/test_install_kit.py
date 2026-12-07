@@ -61,6 +61,68 @@ class InstallKitTests(unittest.TestCase):
                 (root / 'templates/rust-android-driver/injector/src/bot/inject/Main.java').is_file()
             )
 
+    def _template_toml(self, root):
+        return (root / 'templates/rust-android-driver/Cargo.toml').read_text(encoding='utf-8')
+
+    def test_ad_closer_default_git_tag_rewrite(self):
+        version = install_kit.ad_closer_version()
+        self.assertTrue(version)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res = install_kit.install(tmp, run_check=False, with_rust_android_template=True)
+            expected = (
+                f'bot-ad-closer = {{ git = "{install_kit.AD_CLOSER_GIT}", tag = "ad-closer-v{version}" }}'
+            )
+            text = self._template_toml(root)
+            self.assertIn(expected, text)
+            self.assertNotIn('../../modules/bot-ad-closer', text)
+            self.assertEqual(len(res['rewritten']), 1)
+            self.assertEqual(res['rewritten'][0]['new'], expected)
+            self.assertFalse((root / 'templates/rust-android-driver/Cargo.lock').exists())
+
+    def test_ad_closer_custom_git_and_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_kit.install(
+                tmp, run_check=False, with_rust_android_template=True,
+                ad_closer_git='https://example.invalid/fork.git', ad_closer_tag='ad-closer-v9.9.9',
+            )
+            self.assertIn(
+                'bot-ad-closer = { git = "https://example.invalid/fork.git", tag = "ad-closer-v9.9.9" }',
+                self._template_toml(root),
+            )
+
+    def test_ad_closer_local_path_keeps_lockfile(self):
+        local = install_kit.KIT_ROOT / 'modules/bot-ad-closer'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res = install_kit.install(
+                tmp, run_check=False, with_rust_android_template=True, ad_closer_path=str(local)
+            )
+            self.assertIn(f'bot-ad-closer = {{ path = "{local.resolve().as_posix()}" }}', self._template_toml(root))
+            self.assertEqual(len(res['rewritten']), 1)
+            self.assertTrue((root / 'templates/rust-android-driver/Cargo.lock').is_file())
+
+    def test_ad_closer_dry_run_records_rewrite_without_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res = install_kit.install(tmp, dry_run=True, with_rust_android_template=True)
+            self.assertEqual(len(res['rewritten']), 1)
+            self.assertIn('git = ', res['rewritten'][0]['new'])
+            self.assertFalse((root / 'templates').exists())
+            self.assertFalse(any(p.endswith('Cargo.lock') for p in res['copied']))
+
+    def test_ad_closer_version_parser(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / 'Cargo.toml'
+            manifest.write_text(
+                '[workspace]\nversion = "0.0.0"\n[package]\nname = "x"\nversion = "1.2.3"\n'
+                '[dependencies]\nfoo = { version = "4" }\n',
+                encoding='utf-8',
+            )
+            self.assertEqual(install_kit.ad_closer_version(manifest), '1.2.3')
+            self.assertIsNone(install_kit.ad_closer_version(Path(tmp) / 'missing.toml'))
+
     def test_skips_build_outputs(self):
         skip = install_kit.is_ignored_artifact
         self.assertTrue(skip(Path('templates/rust-android-driver/injector/build/bot-inject.jar')))

@@ -2,6 +2,10 @@
 name = "android-driver-starter"
 version = "0.1.0"
 edition = "2021"
-description = "Opt-in, zero-dependency Android bot starter: bot run protocol, adb and on-device transports, injector/evdev/shell input, focus and ad handling, self-recording, root data oracle, humanizer"
+description = "Opt-in Android bot starter: bot run protocol, adb and on-device transports, injector/evdev/shell input, focus and ad handling (via bot-ad-closer), self-recording, root data oracle, humanizer"
 
 [dependencies]
+# Ad detectors and the ad state machine. `install_kit.py --with-rust-android-template`
+# rewrites this path dependency to a pinned `git` + `tag` dependency when it copies the
+# template into a target bot repo.
+bot-ad-closer = { path = "../../modules/bot-ad-closer" }

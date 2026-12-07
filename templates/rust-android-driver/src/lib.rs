@@ -19,6 +19,8 @@ pub mod transport;
 pub mod vision;
 pub mod watch;
 
+pub use bot_ad_closer;
+
 pub use adb::{AdbClient, AdbTransport, Device, DynDevice, LocalDevice};
 pub use game_device::GameDevice;
 pub use ios::IosWdaDevice;

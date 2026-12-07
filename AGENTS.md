@@ -21,6 +21,7 @@ Bootstrap the executor once per live context cycle with workspace root, `EXECUTO
 | Windows host driving adb/devices | `windows-host.md` (on demand) |
 | iOS host tooling / WDA / Windows-to-iPhone (go-ios, tunnel, DDI, signing expiry) | `ios-host.md` (on demand) |
 | Bot manager contract (`bot.json`, run protocol, transports) | `bot-contract.md` (on demand) |
+| Ad closing / new unclosed ads / ad-closer patching | `ad-closer.md` (on demand) |
 | Fix loop (`bot-failure` issues, diagnostic bundles, beta fixes, health-check rollback) | `fix-loop.md` (on demand; scheduled prompt `docs/fix-loop-prompt.txt`) |
 | Framework improvement / experience capture (end of substantive sessions; history first) | `framework-improvement.md` (on demand; template-root prompt `IMPROVE-FRAMEWORK-PROMPT.txt`) |
 | Implementation / repair checks | `validation.md` (mandatory), `rtk.md` when relevant |

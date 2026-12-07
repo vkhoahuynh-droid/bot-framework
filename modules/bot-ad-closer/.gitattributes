@@ -1,0 +1,4 @@
+# Fixture frames are raw pixel data; never let git rewrite line endings inside them.
+*.ppm binary
+*.png binary
+fixtures/manifest.tsv text eol=lf
