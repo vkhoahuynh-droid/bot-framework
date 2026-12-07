@@ -20,7 +20,7 @@ Bot repos (Fillwords, ...) ──CI──▶ GitHub Releases (beta / stable)
 | Deployment gate | Agent fixes publish **beta** pre-releases only. The user promotes to **stable**. Managers run stable unless a device opts into beta. |
 | Android non-root | Shizuku is acceptable (shell-level rights for the `app_process` injector and screencap). Accessibility service is only a fallback. |
 | Manager credentials | A fine-grained GitHub token per manager: read releases and write issues on bot repos only. Nothing broader on devices. |
-| iOS | **Supported on stock iPhones from the Windows manager (changed 2026-12-07).** <br>**Input:** stock iOS has no adb-like input service. The only signing-free routes are iPhone Mirroring, which needs a Mac, and a HID mouse board, which needs hardware, and the user has neither. So input goes through a **preinstalled WebDriverAgent (WDA)**. <br>**Build and signing:** a GitHub macOS runner builds WDA unsigned. The user signs it on Windows with a **free Apple ID**, which expires every 7 days. <br>**Host:** Windows only, with no Mac. Needs iOS 18+ and Developer Mode. <br>**Out of scope:** jailbreak, an on-device iOS manager, a macOS host and HID boards. iOS bots are vision-only: no injector, no memory oracle and no private config. |
+| iOS | **Supported on stock iPhones from the Windows manager (changed 2026-12-07).** <br>**Input:** stock iOS has no adb-like input service. The only signing-free routes are iPhone Mirroring, which needs a Mac, and a HID mouse board, which needs hardware, and the user has neither. So input goes through a **preinstalled WebDriverAgent (WDA)**. <br>**Build and signing:** a GitHub macOS runner builds WDA unsigned. The user signs it on Windows with a **free Apple ID**, which expires every 7 days. <br>**Re-signing:** handled by **SideStore** on the phone (decided 2026-12-07), so no PC is needed for refreshes. The manager never holds Apple credentials and only monitors the expiry. Re-signing built into the manager was declined. <br>**Host:** Windows only, with no Mac. Needs iOS 18+ and Developer Mode. <br>**Out of scope:** jailbreak, an on-device iOS manager, a macOS host and HID boards. iOS bots are vision-only: no injector, no memory oracle and no private config. |
 | Fix-loop trigger | GitHub Issues labelled `bot-failure` act as the queue, and a T3 Code scheduled task handles them. There is no direct inbound call into T3 Code. |
 
 ## Phases
@@ -97,7 +97,13 @@ Run each phase in its own new session (T3 thread). That session reads this file 
      - Build appium/WebDriverAgent at a pinned tag with `build-for-testing` and code signing off.
      - Package `WebDriverAgentRunner-Runner.app` as an unsigned IPA. Follow the official "preinstalled WDA for real devices" rules, including removing the incompatible embedded XCTest frameworks.
      - Publish it with a SHA-256 to a private release.
-     - Document the user's Windows signing steps with a free Apple ID in `docs/ios-setup.md`: Sideloadly or an equivalent, Developer Mode, trust, and the free-account limits (7 days, 3 apps, 10 app IDs per week). Never handle Apple credentials.
+     - Document the setup in `docs/ios-setup.md`. Check SideStore's current official docs for the steps:
+       - The one-time SideStore install from Windows: pairing file and on-device VPN.
+       - Sideloading the WDA IPA through SideStore.
+       - An iOS Shortcuts automation that runs SideStore "Refresh All" every day, so WDA never reaches its 7-day expiry.
+       - Developer Mode and trust.
+       - Free-account limits: 7 days, 3 apps (SideStore uses one of them), 10 app IDs per week. Refreshes reuse the same ID.
+     - Never handle Apple credentials.
    - **Contract.**
      - Add platform `windows-ios` to `protocols/bot-contract.md` and to `release_manifest.py` (with tests).
      - iOS games need an `ios` manifest object: `bundleId`, and the validated `bundleVersions` (`CFBundleVersion` strings), because `package` and `versionCodes` are Android-only.
@@ -113,7 +119,8 @@ Run each phase in its own new session (T3 thread). That session reads this file 
      - `ios doctor` checks pairing, Developer Mode, the DDI, the tunnel, whether WDA is installed, WDA signing expiry, and the `/status` response.
      - Keep the tunnel and forwarding alive for each device, and restart them with backoff.
      - Before each run, check the bundle version against `bundleVersions`.
-     - Signing expiry: warn 24 h ahead. On expiry, pause that phone and open a `needs-human` issue, never `bot-failure`, because expiry is not a bot bug. Treat expiry as the neutral `device` outcome in the health gate.
+     - After a SideStore refresh, WDA may be reinstalled or stopped. When `/status` fails, relaunch the runner once before treating it as a `device` failure.
+     - Signing expiry: warn 24 h ahead, which means the SideStore refresh was missed. On expiry, pause that phone and open a `needs-human` issue, never `bot-failure`, because expiry is not a bot bug. Treat expiry as the neutral `device` outcome in the health gate.
      - Download, verify and switch `windows-ios` releases with the existing store and rollback.
      - Config: an `ios` section with the tool path, a port range, and the WDA bundle id and suffix as installed.
    - **Verification.** Unit tests for everything. A stub-WDA integration test runs `contract_bot` end to end through the manager. A live check runs only if the user has a signed WDA on a phone. Otherwise, report it as pending, as earlier phases did. The Android manager is unchanged.
