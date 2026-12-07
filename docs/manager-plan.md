@@ -1,6 +1,6 @@
 # Bot Manager plan
 
-Status: Phase 0 completed 2026-12-06; Phase 1 next. Decisions recorded 2026-12-06.
+Status: Phase 0 and Phase 1 completed 2026-12-06; Phase 2 next. Decisions recorded 2026-12-06.
 
 ## Goal
 Managers run bots built with this framework. A Windows manager drives Android devices, rooted or not, over adb. An Android manager runs on the phone itself, rooted or not. Managers install and update bots from GitHub Releases, report failures to a T3 Code fix loop, and pick up fixed versions after they are promoted.
@@ -33,11 +33,11 @@ Run each phase in its own new session (T3 thread). That session reads this file 
 0. **Contract (framework).** Covers the `bot.json` manifest, the run protocol and a device transport trait in `templates/rust-android-driver`. The manifest holds the game package and versionCodes, platforms, whether root is needed, a file per platform, SHA-256 checksums and the minimum manager version. The run protocol defines standard arguments, JSON-line events on stdout, exit codes and `report.json`. The transport trait has an adb-from-PC implementation and an on-device local shell implementation. Fillwords is updated to the contract and becomes the first bot.
    **Status: completed 2026-12-06.** The spec is in `protocols/bot-contract.md`. The template has `contract` (`RunArgs`, `Event`/`EventSink`, `RunExit` 0–6, atomic `RunReport`), `transport` (`DeviceTransport`, `AdbTransport`, `LocalShellTransport` over su/Shizuku/direct), `InjectorSpec` and the `contract_bot` example. Fillwords `fillwords-bot` 0.2.0 runs on the contract with `bot/bot.json`, and its root oracle, config watch, injector, ad handling and non-root path all go through the trait. Carried into Phase 1: release CI fills the executable `sha256`/`size` placeholders in `bot.json`, and builds and tests the `aarch64-linux-android` target. Carried into Phase 2: managers pass a persistent `--level-pack-dir`. The contract build of Fillwords has not had a live device run yet.
 1. **Release pipeline.** Give Fillwords its own private repo. GitHub Actions builds the Windows exe, the Android aarch64 binary, the injector jar, the manifest and checksums, and publishes a Release. Beta and stable channels.
-   **Status: in progress, blocked on auth (2026-12-06).**
-   - Framework: `tools/bot-kit/release_manifest.py` (`build` / `validate`, unit-tested) is referenced in `protocols/bot-contract.md`. The template is clippy-clean for `aarch64-linux-android`.
-   - Fillwords (local commit `0320314`): `ci.yml`, `release.yml` (`v*` tags; `-beta.N` makes a pre-release; manual runs make betas only), a user-only `promote.yml`, `bot/injector/build.sh`, and tracked vision fixtures. Local checks and a release dry run pass.
-   - Repo: the private repo `vkhoahuynh-droid/fillwords` exists but is empty. GitHub rejected the push: "refusing to allow an OAuth App to create or update workflow `.github/workflows/ci.yml` without `workflow` scope".
-   - Next: the user runs `gh auth refresh -s workflow`. Then push `main`, push the `v0.2.0-beta.1` tag, and verify the beta release assets.
+   **Status: completed 2026-12-06.**
+   - Framework: `tools/bot-kit/release_manifest.py` (`build` / `validate`, 14 unit tests) is referenced in `protocols/bot-contract.md` and `BOT-KIT-README.md`. The template is clippy-clean for `aarch64-linux-android`.
+   - Fillwords (`vkhoahuynh-droid/fillwords`, private, `0320314`): `ci.yml`, `release.yml` (`v*` tags; `-beta.N` makes a pre-release; manual runs make betas only), user-only `promote.yml`, `bot/injector/build.sh`, and tracked vision fixtures.
+   - Live verification: CI run `47734655994` and Release run `47734656194` both passed on first try. Beta pre-release `v0.2.0-beta.1` published with all 5 assets (`windows-x86_64.exe`, `android-aarch64`, `fillwords-inject-0.2.0-beta.1.jar`, `bot.json`, `SHA256SUMS.txt`) and verified end-to-end with `release_manifest.py validate --dist`.
+   - Carried into Phase 2: managers must use `isPrerelease` (not the version string) to distinguish beta vs stable channels, and pass a persistent `--level-pack-dir`. Live device run of 0.2.0-beta.1 still pending.
 2. **Windows manager MVP (Rust).** Finds devices and detects root. Downloads and verifies releases, switches versions atomically and keeps the previous one for rollback. Runs bots under a watchdog, several devices in parallel and on schedules, and collects reports and `artifacts/unknown/`.
 3. **Fix loop.** On a failure or a new unknown reason, the manager uploads a bundle (to a draft release or a private diagnostics repo) and opens an issue. The T3 scheduled task diagnoses, fixes, opens a PR and builds a beta. A health check gates the new version, with automatic rollback.
 4. **Android manager (Kotlin plus bundled Rust binaries).** Rooted devices first: run the bot through `su`, which enables the injector, memory oracle and config watch. Then non-root through Shizuku.
