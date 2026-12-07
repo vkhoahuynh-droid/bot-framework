@@ -19,6 +19,7 @@ Bootstrap the executor once per live context cycle with workspace root, `EXECUTO
 | Puzzle / algorithm correctness | `solver.md` (additional) |
 | Android game analysis / bot bring-up / root data | `android-rea.md` (on demand) |
 | Windows host driving adb/devices | `windows-host.md` (on demand) |
+| Bot manager contract (`bot.json`, run protocol, transports) | `bot-contract.md` (on demand) |
 | Implementation / repair checks | `validation.md` (mandatory), `rtk.md` when relevant |
 | Context pressure / reset / resume | `context-lifecycle.md` (on demand; use `RESET-PROMPT.txt` / `RESUME-PROMPT.txt`) |
 

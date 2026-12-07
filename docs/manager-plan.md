@@ -1,6 +1,6 @@
 # Bot Manager plan
 
-Status: planned, not started. Decisions recorded 2026-12-06.
+Status: Phase 0 completed 2026-12-06; Phase 1 next. Decisions recorded 2026-12-06.
 
 ## Goal
 Managers run bots built with this framework. A Windows manager drives Android devices, rooted or not, over adb. An Android manager runs on the phone itself, rooted or not. Managers install and update bots from GitHub Releases, report failures to a T3 Code fix loop, and pick up fixed versions after they are promoted.
@@ -31,6 +31,7 @@ Run each phase in its own new session (T3 thread). That session reads this file 
 - **Executor:** exactly one `delegate_task` child on **Claude Opus, High** (`claudeAgent`, `claude-opus-5-5`, effort `high`), bootstrapped with EXECUTOR.md and ENGINEERING.md. The orchestrator reuses this one child for follow-up orders and starts no nested agents.
 
 0. **Contract (framework).** Covers the `bot.json` manifest, the run protocol and a device transport trait in `templates/rust-android-driver`. The manifest holds the game package and versionCodes, platforms, whether root is needed, a file per platform, SHA-256 checksums and the minimum manager version. The run protocol defines standard arguments, JSON-line events on stdout, exit codes and `report.json`. The transport trait has an adb-from-PC implementation and an on-device local shell implementation. Fillwords is updated to the contract and becomes the first bot.
+   **Status: completed 2026-12-06.** The spec is in `protocols/bot-contract.md`. The template has `contract` (`RunArgs`, `Event`/`EventSink`, `RunExit` 0–6, atomic `RunReport`), `transport` (`DeviceTransport`, `AdbTransport`, `LocalShellTransport` over su/Shizuku/direct), `InjectorSpec` and the `contract_bot` example. Fillwords `fillwords-bot` 0.2.0 runs on the contract with `bot/bot.json`, and its root oracle, config watch, injector, ad handling and non-root path all go through the trait. Carried into Phase 1: release CI fills the executable `sha256`/`size` placeholders in `bot.json`, and builds and tests the `aarch64-linux-android` target. Carried into Phase 2: managers pass a persistent `--level-pack-dir`. The contract build of Fillwords has not had a live device run yet.
 1. **Release pipeline.** Give Fillwords its own private repo. GitHub Actions builds the Windows exe, the Android aarch64 binary, the injector jar, the manifest and checksums, and publishes a Release. Beta and stable channels.
 2. **Windows manager MVP (Rust).** Finds devices and detects root. Downloads and verifies releases, switches versions atomically and keeps the previous one for rollback. Runs bots under a watchdog, several devices in parallel and on schedules, and collects reports and `artifacts/unknown/`.
 3. **Fix loop.** On a failure or a new unknown reason, the manager uploads a bundle (to a draft release or a private diagnostics repo) and opens an issue. The T3 scheduled task diagnoses, fixes, opens a PR and builds a beta. A health check gates the new version, with automatic rollback.

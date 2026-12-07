@@ -2,18 +2,21 @@
 //!
 //! The Java helper in `injector/` (built into a dex jar by `injector/build.ps1` or
 //! `injector/build.sh`) runs under `app_process` as the adb shell user and injects
-//! `MotionEvent`s through `InputManager.injectInputEvent`. One long-lived `adb shell`
-//! receives a whole timed gesture per stdin line and plays it back on the device clock,
-//! instead of paying one process spawn (~30-40 ms) per touch sample.
+//! `MotionEvent`s through `InputManager.injectInputEvent`. One long-lived shell (started
+//! through any [`DeviceTransport`]: `adb shell` from the PC, or `su`/Shizuku `rish` on the
+//! phone) receives a whole timed gesture per stdin line and plays it back on the device
+//! clock, instead of paying one process spawn (~30-40 ms) per touch sample. The helper
+//! needs shell (uid 2000) or root rights; a plain app uid cannot inject.
 //!
 //! Protocol: `PING` -> `OK`; `G t:x:y t:x:y ...` -> `OK <device_ms>`; `Q` quits;
 //! failures reply `ERR <reason>` and the helper keeps running.
 
 use crate::humanizer::TimedPoint;
+use crate::transport::{shell_quote, DeviceTransport};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,23 +45,58 @@ impl GestureReport {
     }
 }
 
+/// Where the helper jar goes on the device and which class is the injector. The default
+/// is the template's own helper ([`REMOTE_JAR`], [`MAIN_CLASS`]); bots with their own
+/// helper jar (same stdin protocol) set theirs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InjectorSpec {
+    pub remote_jar: String,
+    pub main_class: String,
+}
+
+impl Default for InjectorSpec {
+    fn default() -> Self {
+        Self {
+            remote_jar: REMOTE_JAR.to_string(),
+            main_class: MAIN_CLASS.to_string(),
+        }
+    }
+}
+
+impl InjectorSpec {
+    /// Device-side command that starts the persistent injector.
+    pub fn command(&self) -> String {
+        format!(
+            "CLASSPATH={} exec app_process / {}",
+            shell_quote(&self.remote_jar),
+            shell_quote(&self.main_class)
+        )
+    }
+
+    /// Pushes a locally built helper jar to [`Self::remote_jar`].
+    pub fn push_jar<T: DeviceTransport + ?Sized>(
+        &self,
+        transport: &T,
+        local_jar: &Path,
+    ) -> Result<(), String> {
+        transport
+            .push(local_jar, &self.remote_jar)
+            .map_err(|e| format!("push {} to {}: {e}", local_jar.display(), self.remote_jar))
+    }
+}
+
 /// Pushes a locally built helper jar to [`REMOTE_JAR`]. To ship a single binary, embed it
 /// with `include_bytes!` and write it to a temp file before calling this.
-pub fn push_jar(adb_path: &str, target: &str, local_jar: &Path) -> Result<(), String> {
-    let out = Command::new(adb_path)
-        .args(["-s", target, "push"])
-        .arg(local_jar)
-        .arg(REMOTE_JAR)
-        .stdout(Stdio::null())
-        .output()
-        .map_err(|e| format!("spawn adb push: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "adb push failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(())
+pub fn push_jar<T: DeviceTransport + ?Sized>(
+    transport: &T,
+    local_jar: &Path,
+) -> Result<(), String> {
+    InjectorSpec::default().push_jar(transport, local_jar)
+}
+
+/// Device-side command that starts the default persistent injector.
+pub fn injector_command() -> String {
+    InjectorSpec::default().command()
 }
 
 pub struct Injector {
@@ -79,20 +117,24 @@ impl std::fmt::Debug for Injector {
 }
 
 impl Injector {
-    /// Pushes `local_jar`, starts the helper and waits for its `READY` line.
-    pub fn start(adb_path: &str, target: &str, local_jar: &Path) -> Result<Self, String> {
-        push_jar(adb_path, target, local_jar)?;
-        let mut child = Command::new(adb_path)
-            .args([
-                "-s",
-                target,
-                "shell",
-                &format!("CLASSPATH={REMOTE_JAR} exec app_process / {MAIN_CLASS}"),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+    /// Pushes `local_jar`, starts the default helper through `transport` and waits for
+    /// `READY`.
+    pub fn start<T: DeviceTransport + ?Sized>(
+        transport: &T,
+        local_jar: &Path,
+    ) -> Result<Self, String> {
+        Self::start_with(transport, local_jar, &InjectorSpec::default())
+    }
+
+    /// Like [`Self::start`] with a custom jar location and main class.
+    pub fn start_with<T: DeviceTransport + ?Sized>(
+        transport: &T,
+        local_jar: &Path,
+        spec: &InjectorSpec,
+    ) -> Result<Self, String> {
+        spec.push_jar(transport, local_jar)?;
+        let mut child = transport
+            .spawn_shell(&spec.command())
             .map_err(|e| format!("spawn injector: {e}"))?;
         let stdin = child.stdin.take().ok_or("injector stdin unavailable")?;
         let stdout = child.stdout.take().ok_or("injector stdout unavailable")?;
@@ -218,6 +260,7 @@ pub fn decimate(pts: &[TimedPoint], min_gap_ms: u32) -> Vec<(i32, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::mock::MockTransport;
 
     fn tp(x: i32, y: i32, t_ms: u32) -> TimedPoint {
         TimedPoint { x, y, t_ms }
@@ -236,6 +279,45 @@ mod tests {
             Some("G 0:10:20 40:0:25 40:30:25 80:30:25")
         );
         assert_eq!(encode_gesture(&g[..1]), None);
+    }
+
+    #[test]
+    fn starts_helper_through_the_transport() {
+        assert_eq!(
+            injector_command(),
+            "CLASSPATH=/data/local/tmp/bot-inject.jar exec app_process / bot.inject.Main"
+        );
+        let mock = MockTransport::new();
+        let err = Injector::start(&mock, Path::new("bot-inject.jar")).err();
+        assert!(err.is_some_and(|e| e.starts_with("spawn injector:")));
+        assert_eq!(
+            mock.calls(),
+            [
+                "push:bot-inject.jar->/data/local/tmp/bot-inject.jar".to_string(),
+                format!("spawn:{}", injector_command()),
+            ]
+        );
+    }
+
+    #[test]
+    fn custom_spec_changes_jar_and_class() {
+        let spec = InjectorSpec {
+            remote_jar: "/data/local/tmp/fw-inject.jar".into(),
+            main_class: "com.fillwords.inject.Main".into(),
+        };
+        assert_eq!(
+            spec.command(),
+            "CLASSPATH=/data/local/tmp/fw-inject.jar exec app_process / com.fillwords.inject.Main"
+        );
+        let mock = MockTransport::new();
+        assert!(Injector::start_with(&mock, Path::new("fw.jar"), &spec).is_err());
+        assert_eq!(
+            mock.calls(),
+            [
+                "push:fw.jar->/data/local/tmp/fw-inject.jar".to_string(),
+                format!("spawn:{}", spec.command()),
+            ]
+        );
     }
 
     #[test]

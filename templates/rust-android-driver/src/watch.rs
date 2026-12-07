@@ -5,20 +5,34 @@
 //!   `<artifacts>/unknown/<ts>_<reason>.png` and `index.log`, throttled per reason, so the
 //!   run continues and the files alone explain what happened. Typical reasons:
 //!   `unknown_screen`, `low_ocr_confidence`, `board_not_in_oracle`, `unsolvable_board`,
-//!   `no_progress`, `ad_without_known_control`.
+//!   `no_progress`, `ad_without_known_control`. [`UnknownRecorder::record_screen`]
+//!   captures the frame through any [`DeviceTransport`]; [`UnknownRecorder::take_recorded`]
+//!   hands the new files to the runner for `unknown_recorded` events.
 //! - [`config_changes`]: key-level diff of two config snapshots (e.g. Firebase remote
-//!   config read as root from `/data/data/<pkg>/files/frc_*_activate.json`, parsed in the
-//!   bot). Log the diff each run and warn when a gated mechanic turns on.
+//!   config read as root from `/data/data/<pkg>/files/frc_*_activate.json` with
+//!   [`read_device_text`], parsed in the bot). Log the diff each run and warn when a gated
+//!   mechanic turns on.
 
+use crate::transport::{DeviceTransport, RootShell, TransportError};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+/// One file written by [`UnknownRecorder`] (for the `unknown_recorded` event).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedUnknown {
+    pub ts_ms: u64,
+    pub reason: String,
+    pub path: PathBuf,
+    pub detail: String,
+}
 
 #[derive(Debug)]
 pub struct UnknownRecorder {
     dir: PathBuf,
     min_interval_ms: u64,
     last: HashMap<String, u64>,
+    recorded: Vec<RecordedUnknown>,
 }
 
 impl UnknownRecorder {
@@ -28,6 +42,40 @@ impl UnknownRecorder {
             dir: artifacts.join("unknown"),
             min_interval_ms,
             last: HashMap::new(),
+            recorded: Vec::new(),
+        }
+    }
+
+    fn throttled(&self, reason: &str, now_ms: u64) -> bool {
+        self.last
+            .get(reason)
+            .is_some_and(|&prev| now_ms.saturating_sub(prev) < self.min_interval_ms)
+    }
+
+    /// Files recorded since the last call, oldest first. Emit one `unknown_recorded`
+    /// event per entry.
+    pub fn take_recorded(&mut self) -> Vec<RecordedUnknown> {
+        std::mem::take(&mut self.recorded)
+    }
+
+    /// Like [`Self::record`], but captures the current screen through `transport` (only
+    /// when the reason is not throttled). A failed capture is logged and returns `None`.
+    pub fn record_screen<T: DeviceTransport + ?Sized>(
+        &mut self,
+        transport: &T,
+        now_ms: u64,
+        reason: &str,
+        detail: &str,
+    ) -> Option<PathBuf> {
+        if self.throttled(&sanitize(reason), now_ms) {
+            return None;
+        }
+        match transport.screencap_png() {
+            Ok(png) => self.record(now_ms, &png, reason, detail),
+            Err(e) => {
+                eprintln!("[record] {reason}: screencap failed ({e}); nothing saved");
+                None
+            }
         }
     }
 
@@ -46,26 +94,46 @@ impl UnknownRecorder {
         detail: &str,
     ) -> Option<PathBuf> {
         let reason = sanitize(reason);
-        if let Some(&prev) = self.last.get(&reason) {
-            if now_ms.saturating_sub(prev) < self.min_interval_ms {
-                return None;
-            }
+        if self.throttled(&reason, now_ms) {
+            return None;
         }
         std::fs::create_dir_all(&self.dir).ok()?;
         let path = self.dir.join(format!("{now_ms}_{reason}.png"));
         std::fs::write(&path, png).ok()?;
         self.last.insert(reason.clone(), now_ms);
+        let detail = detail.replace(['\n', '\t'], " ");
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.dir.join("index.log"))
         {
-            let detail = detail.replace(['\n', '\t'], " ");
             let _ = writeln!(f, "{now_ms}\t{reason}\t{detail}");
         }
         eprintln!("[record] {reason}: saved {}", path.display());
+        self.recorded.push(RecordedUnknown {
+            ts_ms: now_ms,
+            reason,
+            path: path.clone(),
+            detail,
+        });
         Some(path)
     }
+}
+
+/// Reads a device text file (config snapshot) through any transport; as root when `root`
+/// is given (app-private files under `/data/data/<pkg>/`).
+pub fn read_device_text<T: DeviceTransport + ?Sized>(
+    transport: &T,
+    root: Option<&RootShell>,
+    remote: &str,
+) -> Result<String, TransportError> {
+    let bytes = match root {
+        Some(root) => transport.root_read_file(root, remote)?,
+        None => transport.read_file(remote)?,
+    };
+    Ok(String::from_utf8_lossy(&bytes)
+        .trim_start_matches('\u{feff}')
+        .to_string())
 }
 
 fn sanitize(reason: &str) -> String {
@@ -110,6 +178,7 @@ pub fn config_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::mock::{MockTransport, PNG};
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("adds-watch-{name}-{}", std::process::id()));
@@ -139,7 +208,60 @@ mod tests {
         assert_eq!(lines[0], "1000\tunknown_screen\tstate=Other focus=Game");
         assert!(lines[1].starts_with("5000\tlow_ocr_confidence\t"));
         assert!(rec.dir().join("11000_unknown_screen.png").is_file());
+        let taken = rec.take_recorded();
+        assert_eq!(
+            taken.iter().map(|r| r.reason.as_str()).collect::<Vec<_>>(),
+            ["unknown_screen", "low_ocr_confidence", "unknown_screen"]
+        );
+        assert_eq!(taken[0].detail, "state=Other focus=Game");
+        assert!(rec.take_recorded().is_empty());
         let _ = std::fs::remove_dir_all(&artifacts);
+    }
+
+    #[test]
+    fn records_screen_through_transport_only_when_not_throttled() {
+        let artifacts = temp_dir("screen");
+        let mock = MockTransport::new().on("screencap -p", vec![Ok(PNG.to_vec())]);
+        let mut rec = UnknownRecorder::new(&artifacts, 10_000);
+        let path = rec.record_screen(&mock, 1_000, "unknown_screen", "x");
+        assert!(path.as_deref().is_some_and(Path::is_file));
+        assert_eq!(
+            path.and_then(|p| std::fs::read(p).ok()).as_deref(),
+            Some(PNG)
+        );
+        // Throttled: no second capture at all.
+        assert!(rec
+            .record_screen(&mock, 2_000, "unknown_screen", "y")
+            .is_none());
+        assert_eq!(mock.calls().len(), 1);
+        // Failed capture saves nothing and does not fail the run.
+        let broken = MockTransport::new().text("screencap -p", "not a png");
+        assert!(rec.record_screen(&broken, 3_000, "other", "z").is_none());
+        assert_eq!(rec.take_recorded().len(), 1);
+        let _ = std::fs::remove_dir_all(&artifacts);
+    }
+
+    #[test]
+    fn reads_config_text_as_root_or_shell_user() {
+        let root = RootShell {
+            su: Some("su".into()),
+        };
+        let mock = MockTransport::new().text("cat", "\u{feff}{\"flag\":true}");
+        assert_eq!(
+            read_device_text(&mock, Some(&root), "/data/data/p/files/frc.json").ok(),
+            Some("{\"flag\":true}".to_string())
+        );
+        assert_eq!(
+            read_device_text(&mock, None, "/sdcard/x.json").ok(),
+            Some("{\"flag\":true}".to_string())
+        );
+        assert_eq!(
+            mock.calls(),
+            [
+                "exec_out:su -c 'cat /data/data/p/files/frc.json'",
+                "exec_out:cat /sdcard/x.json",
+            ]
+        );
     }
 
     #[test]

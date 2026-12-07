@@ -1,14 +1,30 @@
+//! Input driver over any [`DeviceTransport`] plus the `windows-adb` transport.
+//!
+//! [`Device<T>`] owns the input state (injector session, root evdev, shell `input`) and
+//! works on any transport: [`AdbClient`] (`Device<AdbTransport>`, PC over adb) and
+//! [`LocalDevice`] (`Device<LocalShellTransport>`, on the phone). `Device<T>` itself
+//! implements [`DeviceTransport`], so it can be passed wherever a transport is expected.
+//! Bring the trait into scope (`use android_driver_starter::adb::DeviceTransport`) to call
+//! `shell`, `screencap_png`, `focus`, `detect_root`... on a device.
+
+use crate::contract::Platform;
 use crate::humanizer::TimedPoint;
-use crate::inject::{decimate, GestureReport, Injector};
-use std::fmt;
+use crate::inject::{decimate, GestureReport, Injector, InjectorSpec};
+use crate::transport::{run_checked, LocalShellTransport};
+pub use crate::transport::{
+    shell_quote, DeviceTransport, RootShell, TransportError, SU_CANDIDATES,
+};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+/// Former name of [`TransportError`]; kept so existing bots compile unchanged.
+pub type AdbError = TransportError;
 
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
@@ -23,16 +39,6 @@ const ABS_MT_TRACKING_ID: u16 = 57;
 /// Slow transports (one process per sample) keep at most one sample per this many ms.
 const LEGACY_SAMPLE_GAP_MS: u32 = 40;
 
-/// su binaries tried in order: MuMu (`mu_bak`), Magisk/KernelSU/SuperSU locations, PATH.
-pub const SU_CANDIDATES: &[&str] = &[
-    "/system/xbin/mu_bak",
-    "/system/bin/su",
-    "/system/xbin/su",
-    "/sbin/su",
-    "/debug_ramdisk/su",
-    "su",
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InputMode {
     /// Persistent `app_process` injector first, then root evdev, then shell `input`.
@@ -42,7 +48,8 @@ pub enum InputMode {
     Inject,
     /// Root `/dev/input/eventX` MT Protocol B injection via `sendevent`.
     RootEvdev,
-    /// Shell `input` commands (no root; ~30-40 ms per sample).
+    /// Shell `input` commands (no root; ~30-40 ms per sample). Named after its origin;
+    /// on `android-local` it runs the same `input` commands through the local shell.
     Adb,
 }
 
@@ -62,19 +69,14 @@ impl FromStr for InputMode {
     }
 }
 
-/// How to run a command as root on the device.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RootShell {
-    /// `None` when `adb shell` is already `uid=0`; otherwise the su binary to use.
-    pub su: Option<String>,
-}
-
-impl RootShell {
-    /// Wraps `cmd` so it runs as root inside `adb shell` (quoting handled here).
-    pub fn wrap(&self, cmd: &str) -> String {
-        match &self.su {
-            Some(su) => format!("{} -c {}", shell_quote(su), shell_quote(cmd)),
-            None => format!("sh -c {}", shell_quote(cmd)),
+impl InputMode {
+    /// The CLI spelling (`--input-mode`), also used in events and `report.json`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Inject => "inject",
+            Self::RootEvdev => "root-evdev",
+            Self::Adb => "adb",
         }
     }
 }
@@ -157,56 +159,154 @@ pub fn parse_focus(dumpsys: &str, package: &str, game_activities: &[&str]) -> Fo
     }
 }
 
-#[derive(Debug)]
-pub enum AdbError {
-    Spawn {
-        path: String,
-        source: std::io::Error,
-    },
-    CommandFailed {
-        status: Option<i32>,
-        stderr: String,
-    },
-    InvalidScreencap {
-        len: usize,
-    },
-    RootUnavailable,
-    Injector(String),
+/// `windows-adb` transport: every command goes through `adb -s <target>` from the PC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdbTransport {
+    pub adb_path: String,
+    /// adb serial: `host:port` for emulators/TCP devices, the USB serial for phones.
+    pub target: String,
+    pub preferred_su: Option<String>,
 }
 
-impl fmt::Display for AdbError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Spawn { path, source } => write!(f, "failed to spawn adb at {path}: {source}"),
-            Self::CommandFailed { status, stderr } => {
-                write!(f, "adb command failed (status {status:?}): {stderr}")
-            }
-            Self::InvalidScreencap { len } => write!(f, "invalid screencap output ({len} bytes)"),
-            Self::RootUnavailable => write!(f, "root requested but unavailable on target"),
-            Self::Injector(e) => write!(f, "touch injector failed: {e}"),
+impl AdbTransport {
+    pub fn new(adb_path: impl Into<String>, target: impl Into<String>) -> Self {
+        Self {
+            adb_path: adb_path.into(),
+            target: target.into(),
+            preferred_su: None,
         }
+    }
+
+    /// `adb` arguments for one device command (`shell`, `exec-out`).
+    pub fn device_args(&self, verb: &str, cmd: &str) -> Vec<String> {
+        vec![
+            "-s".to_string(),
+            self.target.clone(),
+            verb.to_string(),
+            cmd.to_string(),
+        ]
+    }
+
+    pub fn push_args(&self, local: &Path, remote: &str) -> Vec<OsString> {
+        vec![
+            "-s".into(),
+            self.target.as_str().into(),
+            "push".into(),
+            local.as_os_str().to_owned(),
+            remote.into(),
+        ]
+    }
+
+    /// True for `host:port` targets, which `adb connect` can re-establish. USB serials
+    /// reattach by themselves, so reconnecting them is a no-op.
+    pub fn is_network_target(&self) -> bool {
+        self.target
+            .rsplit_once(':')
+            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
+    }
+
+    fn adb(&self) -> Command {
+        Command::new(&self.adb_path)
+    }
+
+    /// `adb connect <target>` (network targets only; see [`Self::is_network_target`]).
+    pub fn connect(&self) -> Result<(), TransportError> {
+        if !self.is_network_target() {
+            return Ok(());
+        }
+        let mut cmd = self.adb();
+        cmd.args(["connect", &self.target]);
+        run_checked(cmd, &self.adb_path).map(|_| ())
     }
 }
 
-impl std::error::Error for AdbError {}
+impl DeviceTransport for AdbTransport {
+    fn platform(&self) -> Platform {
+        Platform::WindowsAdb
+    }
 
+    fn describe(&self) -> String {
+        format!("adb:{}", self.target)
+    }
+
+    fn shell(&self, cmd: &str) -> Result<String, TransportError> {
+        let mut c = self.adb();
+        c.args(self.device_args("shell", cmd));
+        let out = run_checked(c, &self.adb_path)?;
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    /// Binary-safe `exec-out` bytes (never redirect them through a PowerShell pipe, which
+    /// corrupts PNGs).
+    fn exec_out(&self, cmd: &str) -> Result<Vec<u8>, TransportError> {
+        let mut c = self.adb();
+        c.args(self.device_args("exec-out", cmd));
+        Ok(run_checked(c, &self.adb_path)?.stdout)
+    }
+
+    fn spawn_shell(&self, cmd: &str) -> Result<Child, TransportError> {
+        self.adb()
+            .args(self.device_args("shell", cmd))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|source| TransportError::Spawn {
+                path: self.adb_path.clone(),
+                source,
+            })
+    }
+
+    fn push(&self, local: &Path, remote: &str) -> Result<(), TransportError> {
+        let mut c = self.adb();
+        c.args(self.push_args(local, remote)).stdout(Stdio::null());
+        run_checked(c, &self.adb_path).map(|_| ())
+    }
+
+    fn reconnect(&self) -> Result<(), TransportError> {
+        self.connect()
+    }
+
+    fn preferred_su(&self) -> Option<&str> {
+        self.preferred_su.as_deref()
+    }
+}
+
+/// Input driver plus transport. See the module docs.
 #[derive(Debug)]
-pub struct AdbClient {
-    pub adb_path: String,
-    pub target: String,
+pub struct Device<T: DeviceTransport> {
+    pub transport: T,
     injector_jar: Option<PathBuf>,
+    injector_spec: InjectorSpec,
     injector: Mutex<Option<Injector>>,
     use_injector: bool,
     evdev: Option<EvdevTouch>,
     next_tracking_id: AtomicU32,
 }
 
-impl AdbClient {
+/// PC-side device over adb (`windows-adb`).
+pub type AdbClient = Device<AdbTransport>;
+/// On-device bot (`android-local`).
+pub type LocalDevice = Device<LocalShellTransport>;
+/// Transport chosen at runtime (e.g. from `--platform`).
+pub type DynDevice = Device<Box<dyn DeviceTransport>>;
+
+impl Device<AdbTransport> {
     pub fn new(adb_path: impl Into<String>, target: impl Into<String>) -> Self {
+        Self::from_transport(AdbTransport::new(adb_path, target))
+    }
+
+    pub fn connect(&self) -> Result<(), TransportError> {
+        self.transport.connect()
+    }
+}
+
+impl<T: DeviceTransport> Device<T> {
+    pub fn from_transport(transport: T) -> Self {
         Self {
-            adb_path: adb_path.into(),
-            target: target.into(),
+            transport,
             injector_jar: None,
+            injector_spec: InjectorSpec::default(),
             injector: Mutex::new(None),
             use_injector: false,
             evdev: None,
@@ -221,6 +321,16 @@ impl AdbClient {
         self
     }
 
+    /// Device jar path and main class of a bot's own helper jar (same stdin protocol).
+    pub fn with_injector_spec(mut self, spec: InjectorSpec) -> Self {
+        self.injector_spec = spec;
+        self
+    }
+
+    pub fn injector_spec(&self) -> &InjectorSpec {
+        &self.injector_spec
+    }
+
     pub fn active_evdev(&self) -> Option<&EvdevTouch> {
         self.evdev.as_ref()
     }
@@ -229,24 +339,36 @@ impl AdbClient {
         self.use_injector
     }
 
-    fn start_injector(&self) -> Result<(), AdbError> {
+    /// The input mode actually in use after [`Self::configure_input_mode`] (never `Auto`).
+    pub fn active_input_mode(&self) -> InputMode {
+        if self.use_injector {
+            InputMode::Inject
+        } else if self.evdev.is_some() {
+            InputMode::RootEvdev
+        } else {
+            InputMode::Adb
+        }
+    }
+
+    fn start_injector(&self) -> Result<(), TransportError> {
         let jar = self
             .injector_jar
             .as_deref()
-            .ok_or_else(|| AdbError::Injector("no injector jar configured".to_string()))?;
-        let inj = Injector::start(&self.adb_path, &self.target, jar).map_err(AdbError::Injector)?;
+            .ok_or_else(|| TransportError::Injector("no injector jar configured".to_string()))?;
+        let inj = Injector::start_with(&self.transport, jar, &self.injector_spec)
+            .map_err(TransportError::Injector)?;
         eprintln!("[input] injector ready ({})", inj.touch_device);
         *self.injector.lock().unwrap_or_else(|e| e.into_inner()) = Some(inj);
         Ok(())
     }
 
     /// Runs a gesture on the injector, restarting it once if the session dropped.
-    fn inject_gesture(&self, pts: &[TimedPoint]) -> Result<GestureReport, AdbError> {
+    fn inject_gesture(&self, pts: &[TimedPoint]) -> Result<GestureReport, TransportError> {
         let mut last_err = String::new();
         for attempt in 0..2 {
             if attempt > 0 {
                 eprintln!("[input] injector error ({last_err}); restarting");
-                let _ = self.connect();
+                let _ = self.transport.reconnect();
                 self.start_injector()?;
             }
             let mut guard = self.injector.lock().unwrap_or_else(|e| e.into_inner());
@@ -262,12 +384,12 @@ impl AdbClient {
                 }
             }
         }
-        Err(AdbError::Injector(last_err))
+        Err(TransportError::Injector(last_err))
     }
 
     /// Selects the input transport and logs the choice. Measure it before trusting it
     /// (see `protocols/validation.md`, "Measure real input timing").
-    pub fn configure_input_mode(&mut self, mode: InputMode) -> Result<(), AdbError> {
+    pub fn configure_input_mode(&mut self, mode: InputMode) -> Result<(), TransportError> {
         self.use_injector = false;
         self.evdev = None;
         match mode {
@@ -278,7 +400,9 @@ impl AdbClient {
             }
             InputMode::Adb => eprintln!("[input] mode=adb (shell input, non-root)"),
             InputMode::RootEvdev => {
-                let ev = self.detect_root_evdev().ok_or(AdbError::RootUnavailable)?;
+                let ev = self
+                    .detect_root_evdev()
+                    .ok_or(TransportError::RootUnavailable)?;
                 eprintln!("[input] mode=root-evdev {}", describe_evdev(&ev));
                 self.evdev = Some(ev);
             }
@@ -302,25 +426,6 @@ impl AdbClient {
             }
         }
         Ok(())
-    }
-
-    /// Finds a way to run commands as root: `adb shell` already uid 0, or a working su.
-    pub fn detect_root(&self) -> Option<RootShell> {
-        let is_root = |out: Result<String, AdbError>| out.is_ok_and(|o| o.contains("uid=0("));
-        if is_root(self.shell("id")) {
-            return Some(RootShell { su: None });
-        }
-        SU_CANDIDATES.iter().find_map(|su| {
-            let probe = format!("{} -c id", shell_quote(su));
-            is_root(self.shell(&probe)).then(|| RootShell {
-                su: Some((*su).to_string()),
-            })
-        })
-    }
-
-    /// Runs `cmd` as root and returns stdout.
-    pub fn root_shell(&self, root: &RootShell, cmd: &str) -> Result<String, AdbError> {
-        self.shell(&root.wrap(cmd))
     }
 
     fn detect_root_evdev(&self) -> Option<EvdevTouch> {
@@ -348,112 +453,9 @@ impl AdbClient {
         })
     }
 
-    pub fn connect(&self) -> Result<(), AdbError> {
-        let out = Command::new(&self.adb_path)
-            .args(["connect", &self.target])
-            .output()
-            .map_err(|source| AdbError::Spawn {
-                path: self.adb_path.clone(),
-                source,
-            })?;
-        if !out.status.success() {
-            return Err(AdbError::CommandFailed {
-                status: out.status.code(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            });
-        }
-        Ok(())
-    }
-
-    /// PNG bytes straight from `exec-out` (binary-safe here; never redirect it through a
-    /// PowerShell pipe, which corrupts PNGs).
-    pub fn screencap_png(&self) -> Result<Vec<u8>, AdbError> {
-        let out = Command::new(&self.adb_path)
-            .args(["-s", &self.target, "exec-out", "screencap", "-p"])
-            .output()
-            .map_err(|source| AdbError::Spawn {
-                path: self.adb_path.clone(),
-                source,
-            })?;
-        if !out.status.success() {
-            return Err(AdbError::CommandFailed {
-                status: out.status.code(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            });
-        }
-        if out.stdout.len() < 8 || &out.stdout[..4] != b"\x89PNG" {
-            return Err(AdbError::InvalidScreencap {
-                len: out.stdout.len(),
-            });
-        }
-        Ok(out.stdout)
-    }
-
-    /// Capture PNG with a single bounded reconnect retry on transient ADB drops.
-    pub fn screencap_png_with_reconnect(&self, backoff: Duration) -> Result<Vec<u8>, AdbError> {
-        match self.screencap_png() {
-            Ok(bytes) => Ok(bytes),
-            Err(err) => {
-                eprintln!("[adb] screencap failed ({err}), attempting single reconnect...");
-                let _ = self.connect();
-                thread::sleep(backoff);
-                self.screencap_png()
-            }
-        }
-    }
-
-    pub fn shell(&self, cmd: &str) -> Result<String, AdbError> {
-        let out = Command::new(&self.adb_path)
-            .args(["-s", &self.target, "shell", cmd])
-            .output()
-            .map_err(|source| AdbError::Spawn {
-                path: self.adb_path.clone(),
-                source,
-            })?;
-        if !out.status.success() {
-            return Err(AdbError::CommandFailed {
-                status: out.status.code(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            });
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
-    }
-
-    /// Current focus classified against the game's package and activities.
-    pub fn focus(&self, package: &str, game_activities: &[&str]) -> Result<Focus, AdbError> {
-        let out = self.shell("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'")?;
-        Ok(parse_focus(&out, package, game_activities))
-    }
-
-    /// Brings the game's task to the front (also how to leave a store redirect).
-    pub fn launch(&self, package: &str) -> Result<(), AdbError> {
-        self.shell(&format!(
-            "monkey -p {} -c android.intent.category.LAUNCHER 1",
-            shell_quote(package)
-        ))?;
-        Ok(())
-    }
-
-    pub fn pidof(&self, package: &str) -> Option<u32> {
-        self.shell(&format!("pidof {}", shell_quote(package)))
-            .ok()?
-            .split_whitespace()
-            .next()?
-            .parse()
-            .ok()
-    }
-
-    /// Installed `versionCode`; key caches and oracle data by it.
-    pub fn version_code(&self, package: &str) -> Option<String> {
-        let out = self
-            .shell(&format!("dumpsys package {}", shell_quote(package)))
-            .ok()?;
-        parse_version_code(&out)
-    }
-
     /// Plays a timed gesture (first point = down, last = up). The injector honours the
     /// timeline exactly; slower transports get a time-decimated path. Log the report.
-    pub fn swipe_gesture(&self, pts: &[TimedPoint]) -> Result<GestureReport, AdbError> {
+    pub fn swipe_gesture(&self, pts: &[TimedPoint]) -> Result<GestureReport, TransportError> {
         let planned_ms = pts.last().map_or(0, |p| u64::from(p.t_ms));
         if pts.len() >= 2 && self.use_injector {
             return self.inject_gesture(pts);
@@ -468,7 +470,7 @@ impl AdbClient {
         })
     }
 
-    pub fn tap(&self, x: i32, y: i32) -> Result<(), AdbError> {
+    pub fn tap(&self, x: i32, y: i32) -> Result<(), TransportError> {
         if self.use_injector {
             // Deterministic 50-89 ms press so taps are not all identical.
             let hold = 50 + (x.wrapping_mul(7).wrapping_add(y.wrapping_mul(13))).rem_euclid(40);
@@ -486,7 +488,7 @@ impl AdbClient {
         Ok(())
     }
 
-    pub fn swipe_points(&self, points: &[(i32, i32)]) -> Result<(), AdbError> {
+    pub fn swipe_points(&self, points: &[(i32, i32)]) -> Result<(), TransportError> {
         if points.is_empty() {
             return Ok(());
         }
@@ -508,28 +510,43 @@ impl AdbClient {
         if let Some(ev) = &self.evdev {
             return self.evdev_swipe(ev, points);
         }
-        let mut parts = Vec::with_capacity(points.len() + 2);
-        let (x0, y0) = points[0];
-        parts.push(format!("input motionevent DOWN {x0} {y0}"));
-        for &(x, y) in &points[1..] {
-            parts.push(format!("input motionevent MOVE {x} {y}"));
-        }
-        let (xn, yn) = points[points.len() - 1];
-        parts.push(format!("input motionevent UP {xn} {yn}"));
-        self.shell(&parts.join(" && "))?;
+        self.shell(&build_input_swipe_command(points))?;
         Ok(())
     }
 
-    fn evdev_swipe(&self, ev: &EvdevTouch, points: &[(i32, i32)]) -> Result<(), AdbError> {
+    fn evdev_swipe(&self, ev: &EvdevTouch, points: &[(i32, i32)]) -> Result<(), TransportError> {
         let tid = self.next_tracking_id.fetch_add(1, Ordering::Relaxed) % 60_000 + 1;
         let script = build_evdev_swipe_script(ev, tid, points);
         self.root_shell(&ev.root, &script)?;
         Ok(())
     }
+}
 
-    pub fn keyevent_back(&self) -> Result<(), AdbError> {
-        self.shell("input keyevent 4")?;
-        Ok(())
+/// A device is a transport too: oracle scans, recorders and injector helpers accept it.
+impl<T: DeviceTransport> DeviceTransport for Device<T> {
+    fn platform(&self) -> Platform {
+        self.transport.platform()
+    }
+    fn describe(&self) -> String {
+        self.transport.describe()
+    }
+    fn shell(&self, cmd: &str) -> Result<String, TransportError> {
+        self.transport.shell(cmd)
+    }
+    fn exec_out(&self, cmd: &str) -> Result<Vec<u8>, TransportError> {
+        self.transport.exec_out(cmd)
+    }
+    fn spawn_shell(&self, cmd: &str) -> Result<Child, TransportError> {
+        self.transport.spawn_shell(cmd)
+    }
+    fn push(&self, local: &Path, remote: &str) -> Result<(), TransportError> {
+        self.transport.push(local, remote)
+    }
+    fn reconnect(&self) -> Result<(), TransportError> {
+        self.transport.reconnect()
+    }
+    fn preferred_su(&self) -> Option<&str> {
+        self.transport.preferred_su()
     }
 }
 
@@ -538,6 +555,21 @@ fn describe_evdev(ev: &EvdevTouch) -> String {
         "su={:?} dev={} x=[{}..{}] y=[{}..{}] screen={}x{}",
         ev.root.su, ev.device, ev.min_x, ev.max_x, ev.min_y, ev.max_y, ev.screen_w, ev.screen_h
     )
+}
+
+/// One shell line of `input motionevent` DOWN/MOVE/UP for at least two points.
+pub fn build_input_swipe_command(points: &[(i32, i32)]) -> String {
+    let Some((&(x0, y0), rest)) = points.split_first() else {
+        return String::new();
+    };
+    let mut parts = Vec::with_capacity(points.len() + 1);
+    parts.push(format!("input motionevent DOWN {x0} {y0}"));
+    for &(x, y) in rest {
+        parts.push(format!("input motionevent MOVE {x} {y}"));
+    }
+    let (xn, yn) = points[points.len() - 1];
+    parts.push(format!("input motionevent UP {xn} {yn}"));
+    parts.join(" && ")
 }
 
 pub fn build_evdev_swipe_script(
@@ -589,18 +621,6 @@ pub fn save_failure_artifact(
     fs::write(&path, bytes)?;
     eprintln!("[debug] saved failure artifact to {}", path.display());
     Ok(path)
-}
-
-pub fn shell_quote(s: &str) -> String {
-    if !s.is_empty()
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'=')
-        })
-    {
-        return s.to_string();
-    }
-    let escaped = s.replace('\'', "'\"'\"'");
-    format!("'{escaped}'")
 }
 
 pub fn parse_version_code(dumpsys_package: &str) -> Option<String> {
@@ -693,6 +713,7 @@ pub fn parse_wm_size(output: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::mock::MockTransport;
 
     #[test]
     fn default_input_mode_is_auto_and_modes_parse() {
@@ -702,6 +723,14 @@ mod tests {
         assert_eq!("root-evdev".parse::<InputMode>(), Ok(InputMode::RootEvdev));
         assert_eq!("auto".parse::<InputMode>(), Ok(InputMode::Auto));
         assert!("unknown".parse::<InputMode>().is_err());
+        for m in [
+            InputMode::Auto,
+            InputMode::Inject,
+            InputMode::RootEvdev,
+            InputMode::Adb,
+        ] {
+            assert_eq!(m.as_str().parse::<InputMode>(), Ok(m));
+        }
     }
 
     #[test]
@@ -730,23 +759,6 @@ mod tests {
         let out = "    versionCode=300871 minSdk=23 targetSdk=34\n    versionName=3.0.8";
         assert_eq!(parse_version_code(out).as_deref(), Some("300871"));
         assert_eq!(parse_version_code("nothing"), None);
-    }
-
-    #[test]
-    fn root_shell_wraps_and_quotes() {
-        let su = RootShell {
-            su: Some("/system/xbin/mu_bak".to_string()),
-        };
-        assert_eq!(su.wrap("id"), "/system/xbin/mu_bak -c id");
-        assert_eq!(
-            su.wrap("cat /data/data/x/files/a b"),
-            "/system/xbin/mu_bak -c 'cat /data/data/x/files/a b'"
-        );
-        let shell_root = RootShell { su: None };
-        assert_eq!(
-            shell_root.wrap("echo 'hi'"),
-            "sh -c 'echo '\"'\"'hi'\"'\"''"
-        );
     }
 
     #[test]
@@ -800,13 +812,6 @@ add device 2: /dev/input/event4
     }
 
     #[test]
-    fn quotes_shell_strings_safely() {
-        assert_eq!(shell_quote("/system/xbin/mu_bak"), "/system/xbin/mu_bak");
-        assert_eq!(shell_quote("ls -la"), "'ls -la'");
-        assert_eq!(shell_quote("echo 'hi'"), "'echo '\"'\"'hi'\"'\"''");
-    }
-
-    #[test]
     fn builds_mt_protocol_b_script() {
         let ev = EvdevTouch {
             root: RootShell { su: None },
@@ -826,5 +831,126 @@ add device 2: /dev/input/event4
         assert!(script.contains("sendevent /dev/input/event4 3 54 80"));
         assert!(script.contains("sendevent /dev/input/event4 3 57 -1"));
         assert!(script.contains("sendevent /dev/input/event4 1 330 0"));
+    }
+
+    #[test]
+    fn adb_transport_builds_commands() {
+        let t = AdbTransport::new("adb", "127.0.0.1:16384");
+        assert_eq!(
+            t.device_args("shell", "dumpsys window"),
+            ["-s", "127.0.0.1:16384", "shell", "dumpsys window"]
+        );
+        assert_eq!(
+            t.device_args("exec-out", "screencap -p"),
+            ["-s", "127.0.0.1:16384", "exec-out", "screencap -p"]
+        );
+        let push = t.push_args(Path::new("build/bot-inject.jar"), "/data/local/tmp/x.jar");
+        assert_eq!(push[2], "push");
+        assert_eq!(push[3], "build/bot-inject.jar");
+        assert_eq!(push[4], "/data/local/tmp/x.jar");
+        assert_eq!(t.platform(), Platform::WindowsAdb);
+        assert_eq!(t.describe(), "adb:127.0.0.1:16384");
+        assert!(t.is_network_target());
+        assert!(!AdbTransport::new("adb", "R58M12ABCDE").is_network_target());
+        assert!(!AdbTransport::new("adb", "emulator-5554").is_network_target());
+        // USB serials have nothing to reconnect: no adb process is started.
+        assert!(AdbTransport::new("no-such-adb-binary", "R58M12ABCDE")
+            .reconnect()
+            .is_ok());
+        assert!(matches!(
+            AdbTransport::new("no-such-adb-binary", "127.0.0.1:5555").shell("id"),
+            Err(TransportError::Spawn { .. })
+        ));
+    }
+
+    #[test]
+    fn adb_client_keeps_its_constructor_and_reports_input_mode() {
+        let client = AdbClient::new("adb", "127.0.0.1:16384").with_injector_jar("bot-inject.jar");
+        assert_eq!(client.transport.adb_path, "adb");
+        assert_eq!(client.transport.target, "127.0.0.1:16384");
+        assert!(!client.uses_injector());
+        assert_eq!(client.active_input_mode(), InputMode::Adb);
+        assert_eq!(client.describe(), "adb:127.0.0.1:16384");
+    }
+
+    #[test]
+    fn device_sends_shell_input_through_any_transport() {
+        let mock = MockTransport::new().text("input", "");
+        let mut dev = Device::from_transport(mock);
+        assert!(dev.configure_input_mode(InputMode::Adb).is_ok());
+        assert!(dev.tap(10, 20).is_ok());
+        assert!(dev.swipe_points(&[(1, 2), (3, 4), (5, 6)]).is_ok());
+        assert!(dev.keyevent_back().is_ok());
+        assert_eq!(
+            dev.transport.calls(),
+            [
+                "shell:input tap 10 20",
+                "shell:input motionevent DOWN 1 2 && input motionevent MOVE 3 4 && input motionevent MOVE 5 6 && input motionevent UP 5 6",
+                "shell:input keyevent 4",
+            ]
+        );
+    }
+
+    #[test]
+    fn device_uses_root_evdev_when_root_is_found() {
+        let getevent = "add device 2: /dev/input/event4\n  ABS_MT_POSITION_X : value 0, min 0, max 539\n  ABS_MT_POSITION_Y : value 0, min 0, max 959\n";
+        let mock = MockTransport::new()
+            .text("getevent -lp", getevent)
+            .text("wm size", "Physical size: 540x960")
+            .text("sendevent", "")
+            .text("id", "uid=0(root)");
+        let mut dev = Device::from_transport(mock);
+        assert!(dev.configure_input_mode(InputMode::RootEvdev).is_ok());
+        assert_eq!(dev.active_input_mode(), InputMode::RootEvdev);
+        assert!(dev.tap(10, 20).is_ok());
+        let calls = dev.transport.calls();
+        let last = calls.last().cloned().unwrap_or_default();
+        assert!(
+            last.starts_with("shell:sh -c 'sendevent /dev/input/event4 3 47 0;"),
+            "{last}"
+        );
+    }
+
+    #[test]
+    fn root_evdev_without_root_fails_cleanly() {
+        let mock = MockTransport::new().text("id", "uid=2000(shell)");
+        let mut dev = Device::from_transport(mock);
+        assert!(matches!(
+            dev.configure_input_mode(InputMode::RootEvdev),
+            Err(TransportError::RootUnavailable)
+        ));
+        // Auto without an injector jar and without root falls back to shell input.
+        assert!(dev.configure_input_mode(InputMode::Auto).is_ok());
+        assert_eq!(dev.active_input_mode(), InputMode::Adb);
+    }
+
+    #[test]
+    fn inject_mode_pushes_jar_and_starts_helper_via_transport() {
+        let mut dev =
+            Device::from_transport(MockTransport::new()).with_injector_jar("build/bot-inject.jar");
+        assert!(matches!(
+            dev.configure_input_mode(InputMode::Inject),
+            Err(TransportError::Injector(_))
+        ));
+        let calls = dev.transport.calls();
+        assert_eq!(
+            calls,
+            [
+                format!(
+                    "push:{}->/data/local/tmp/bot-inject.jar",
+                    Path::new("build/bot-inject.jar").display()
+                ),
+                "spawn:CLASSPATH=/data/local/tmp/bot-inject.jar exec app_process / bot.inject.Main"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn dyn_device_runs_on_a_runtime_chosen_transport() {
+        let boxed: Box<dyn DeviceTransport> = Box::new(MockTransport::new().text("input", ""));
+        let dev: DynDevice = Device::from_transport(boxed);
+        assert!(dev.tap(1, 1).is_ok());
+        assert_eq!(dev.platform(), Platform::WindowsAdb);
     }
 }

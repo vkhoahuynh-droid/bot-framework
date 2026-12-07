@@ -8,8 +8,8 @@
 //! shrinks. Rescan when a fresh on-screen state is missing from the cache (servers can
 //! replace content without an app update).
 
-use crate::adb::{AdbClient, AdbError, RootShell};
 use crate::inject::REMOTE_JAR;
+use crate::transport::{DeviceTransport, RootShell, TransportError};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -63,24 +63,26 @@ pub fn parse_scan_output(out: &str) -> ScanResult {
     ScanResult { objects, summary }
 }
 
-/// Scans `pid`'s heap as root. The helper jar must already be on the device
+/// Scans `pid`'s heap as root through any transport (`AdbClient` from the PC, or a
+/// `LocalDevice` on the phone). The helper jar must already be on the device
 /// (`inject::push_jar`). Typical cost: a few seconds for a Unity game.
-pub fn scan_heap_json(
-    adb: &AdbClient,
+pub fn scan_heap_json<T: DeviceTransport + ?Sized>(
+    transport: &T,
     root: &RootShell,
     pid: u32,
     prefix: &str,
     contains: Option<&str>,
     max_object: usize,
-) -> Result<ScanResult, AdbError> {
-    let cmd =
-        scan_command(pid, prefix, contains, max_object).ok_or_else(|| AdbError::CommandFailed {
+) -> Result<ScanResult, TransportError> {
+    let cmd = scan_command(pid, prefix, contains, max_object).ok_or_else(|| {
+        TransportError::CommandFailed {
             status: None,
             stderr: format!("invalid scan prefix {prefix:?} or max_object {max_object}"),
-        })?;
-    let out = adb.root_shell(root, &cmd)?;
+        }
+    })?;
+    let out = transport.root_shell(root, &cmd)?;
     if let Some(err) = out.lines().find(|l| l.starts_with("ERR")) {
-        return Err(AdbError::CommandFailed {
+        return Err(TransportError::CommandFailed {
             status: None,
             stderr: err.to_string(),
         });
@@ -151,6 +153,7 @@ impl OracleCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::mock::MockTransport;
 
     #[test]
     fn builds_hex_scan_command() {
@@ -172,6 +175,34 @@ mod tests {
             r.summary.as_deref(),
             Some("DONE objects=2 scanned_mb=310 ms=3400")
         );
+    }
+
+    #[test]
+    fn scans_heap_as_root_through_a_transport() {
+        let root = RootShell {
+            su: Some("su".into()),
+        };
+        let cmd = scan_command(77, "{\"w\":", None, 4096).unwrap_or_default();
+        let mock = MockTransport::new().text(
+            "MemScan",
+            "{\"w\":1}\nDONE objects=1 scanned_mb=12 ms=900\n",
+        );
+        let r = scan_heap_json(&mock, &root, 77, "{\"w\":", None, 4096);
+        assert_eq!(
+            r.ok().map(|r| r.objects),
+            Some(vec!["{\"w\":1}".to_string()])
+        );
+        assert_eq!(mock.calls(), [format!("shell:{}", root.wrap(&cmd))]);
+
+        let failing = MockTransport::new().text("MemScan", "ERR no such pid\n");
+        assert!(matches!(
+            scan_heap_json(&failing, &root, 77, "{\"w\":", None, 4096),
+            Err(TransportError::CommandFailed { stderr, .. }) if stderr == "ERR no such pid"
+        ));
+        // Invalid input never reaches the device.
+        let untouched = MockTransport::new();
+        assert!(scan_heap_json(&untouched, &root, 77, "w", None, 4096).is_err());
+        assert!(untouched.calls().is_empty());
     }
 
     #[test]

@@ -4,13 +4,30 @@ Zero-dependency, game-agnostic Rust modules for Android bots, extracted from a p
 
 | Module | What it gives you |
 | --- | --- |
-| `adb` | Four input modes: `auto` (default) tries `inject`, then `root-evdev`, then `adb`. Also `detect_root` (shell uid 0, `mu_bak`, Magisk/KernelSU su), `root_shell` with safe quoting, `focus()`/`parse_focus` returning Game / GameAd / External / Unknown, `launch`, `pidof`, `version_code`, PNG screencap with reconnect, and `getevent`/`wm size` parsers. |
-| `inject` | A persistent `app_process` injector session. No root needed and timing is exact. Gestures use the `G t:x:y ...` protocol. `GestureReport` gives planned, device and wall ms, plus `too_slow(1.5)`. `decimate` thins gestures for slow transports. |
+| `contract` | The bot run protocol from `protocols/bot-contract.md`. `RunArgs` parses the standard CLI (`--platform`, `--device`, `--shell`/`--su`/`--rish`, `--input-mode`, `--injector-jar`, `--artifacts`, `--max-levels`, `--report`...). `Event` and `EventSink` write JSON-line events (`started`, `level_done`, `ad_closed`, `unknown_recorded`, `stuck`, `error`, `finished`) to stdout. `RunExit` holds the fixed exit codes. `RunReport` writes `report.json` atomically. |
+| `transport` | The `DeviceTransport` trait: `shell`, `exec_out`, `spawn_shell` and `push` as primitives, plus provided `screencap_png` (with reconnect), `detect_root`/`root_shell`/`root_read_file`, `read_file`/`pull`, `focus`, `launch`, `pidof`, `version_code` and `keyevent_back`. `LocalShellTransport` is the `android-local` implementation: `direct()` for `sh`, `su(path)` for root, `shizuku(rish)`, or `Custom`. Also `RootShell`, `shell_quote` and `SU_CANDIDATES`. |
+| `adb` | `AdbTransport` is the `windows-adb` implementation (`adb -s <serial>`; it reconnects `host:port` targets only). `Device<T>` is the input driver on any transport: `AdbClient = Device<AdbTransport>`, `LocalDevice = Device<LocalShellTransport>`, `DynDevice = Device<Box<dyn DeviceTransport>>`. It has four input modes: `auto` (default) tries `inject`, then `root-evdev`, then `adb` (shell `input`). Also `parse_focus` returning Game / GameAd / External / Unknown, and the `getevent`/`wm size` parsers. |
+| `inject` | A persistent `app_process` injector session started through any transport. No root is needed (shell uid), and timing is exact. Gestures use the `G t:x:y ...` protocol. `GestureReport` gives planned, device and wall ms, plus `too_slow(1.5)`. `decimate` thins gestures for slow transports. |
 | `humanizer` | Seeded RNG, jitter, Bezier paths, and `build_swipe_gesture`, which produces `TimedPoint`s with press/hop/release timing. |
-| `vision` | Ad-control detectors on a plain RGB frame: `find_close_x`, `find_skip_glyph` (▶|, shape-only ZNCC) and `find_corner_disc_button`. |
-| `ad` | `handle_ad_focus` over an `AdDevice` trait. It taps X, then skip, then a disc; does a reveal tap every 6 s; on a store redirect it switches back and blacklists the spot; a bounded Back; and on timeout it records evidence and presses Back. Host-tested with a mock and a virtual clock. |
-| `watch` | `UnknownRecorder` writes throttled `artifacts/unknown/<ts>_<reason>.png` files plus `index.log`. `config_changes` diffs config snapshots. |
-| `oracle` | Root, read-only heap scan for decrypted JSON (`scan_heap_json`), with an `OracleCache` per package and versionCode that merges and never shrinks. |
+| `vision` | Ad-control detectors on a plain RGB frame: `find_close_x`, `find_skip_glyph` (▶\|, shape-only ZNCC) and `find_corner_disc_button`. |
+| `ad` | `handle_ad_focus` over an `AdDevice` trait. It taps X, then skip, then a disc; does a reveal tap every 6 s; on a store redirect it switches back and blacklists the spot; a bounded Back; and on timeout it records evidence and presses Back. `DeviceAd` implements `AdDevice` for any `Device<T>` (you pass the PNG decoder). Host-tested with mocks and a virtual clock. |
+| `watch` | `UnknownRecorder` writes throttled `artifacts/unknown/<ts>_<reason>.png` files plus `index.log`. `record_screen` captures through a transport. `take_recorded` feeds `unknown_recorded` events. `read_device_text` reads config snapshots (as root if needed). `config_changes` diffs config snapshots. |
+| `oracle` | Root, read-only heap scan for decrypted JSON (`scan_heap_json`, on any transport), with an `OracleCache` per package and versionCode that merges and never shrinks. |
+
+## One bot, two platforms
+
+Write the bot against `Device<T>` / `DeviceTransport` and let the CLI choose the transport. `examples/contract_bot.rs` is a compiled skeleton of the whole flow: parse `RunArgs`, `open_device()`, check reachability, root and `versionCode`, choose the input mode, emit `started`/`level_done`, write `report.json`, emit `finished`, and exit with the matching `RunExit`. Every failure path goes through `error` → report → `finished`.
+
+```sh
+cargo run --example contract_bot -- --device 127.0.0.1:16384 --max-levels 1
+```
+
+| Platform | How the manager starts it | Rights |
+| --- | --- | --- |
+| `windows-adb` | `bot.exe --device R58M12ABCDE --injector-jar C:\...\bot-inject.jar ...` | adb shell (uid 2000), and root through `su`/`mu_bak` when available |
+| `android-local` | `bot --platform android-local --shell su` (rooted phone) or `--shell shizuku --rish /data/local/tmp/rish` | Root, or the Shizuku shell uid |
+
+With `--shell su`, every command goes through a fresh `su -c` call. Turn off Magisk's per-request toast/log for the bot's uid, or expect one per command.
 
 ## On-device helper (`injector/`)
 
@@ -21,7 +38,15 @@ pwsh injector/build.ps1      # Windows (or powershell -File injector/build.ps1)
 sh injector/build.sh         # Linux/macOS
 ```
 
-Pass the jar with `AdbClient::new(adb, target).with_injector_jar(path)`. To ship one binary, `include_bytes!` the jar and write it to a temp file before starting. `MemScan` takes its arguments as hex so that adb, su and PowerShell quoting cannot corrupt them.
+Pass the jar with `--injector-jar` (`RunArgs::open_device` applies it) or `Device::with_injector_jar(path)`. The jar is pushed to `/data/local/tmp/bot-inject.jar` through the transport: `adb push` on `windows-adb`, a `cat >` over the local shell on `android-local`. To ship one binary, `include_bytes!` the jar and write it to a temp file before starting. `MemScan` takes its arguments as hex so that adb, su and PowerShell quoting cannot corrupt them.
+
+## Migrating from the pre-transport API
+
+- `AdbClient::new(adb, serial)`, `with_injector_jar`, `configure_input_mode`, `tap`, `swipe_points` and `swipe_gesture` are unchanged.
+- `shell`, `screencap_png`, `screencap_png_with_reconnect`, `detect_root`, `root_shell`, `focus`, `launch`, `pidof`, `version_code` and `keyevent_back` are now `DeviceTransport` methods. Add `use android_driver_starter::adb::DeviceTransport;`.
+- The fields `client.adb_path` and `client.target` move to `client.transport.adb_path` and `client.transport.target`.
+- `AdbError` is now an alias of `TransportError` (new variant: `Io`).
+- `inject::push_jar(transport, jar)`, `Injector::start(transport, jar)` and `oracle::scan_heap_json(transport, ...)` take a transport instead of `adb_path`/`target`.
 
 ## Validate standalone
 
@@ -29,6 +54,7 @@ Pass the jar with `AdbClient::new(adb, target).with_injector_jar(path)`. To ship
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
+cargo test --doc
 ```
 
 Detector thresholds come from real ad frames. The synthetic tests here only pin down basic behaviour, so add every frame your bot captures (positives and negatives) as fixtures in the bot itself.

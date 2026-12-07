@@ -4,11 +4,16 @@
 //!
 //! Call [`handle_ad_focus`] at startup, before any tutorial/popup tap, on stuck streaks
 //! and every ~10 s. The device is behind [`AdDevice`] so the state machine is host-tested
-//! with a mock and a virtual clock.
+//! with a mock and a virtual clock. [`DeviceAd`] implements [`AdDevice`] for any
+//! [`Device<T>`] (adb from the PC or a local shell on the phone).
 
-use crate::adb::Focus;
+use crate::adb::{Device, Focus};
+use crate::contract::epoch_ms;
 use crate::humanizer::{jitter_tap, SeededRng};
+use crate::transport::{DeviceTransport, TransportError};
 use crate::vision::{find_close_x, find_corner_disc_button, find_skip_glyph, RgbImage};
+use crate::watch::UnknownRecorder;
+use std::time::{Duration, Instant};
 
 /// What the handler needs from the device and runner.
 pub trait AdDevice {
@@ -25,6 +30,109 @@ pub trait AdDevice {
     fn now_ms(&mut self) -> u64;
     /// Keep evidence of an ad no detector understands (e.g. `artifacts/unknown/`).
     fn record_unknown(&mut self, _frame: &RgbImage, _reason: &str, _detail: &str) {}
+}
+
+/// [`AdDevice`] over a real [`Device<T>`] on any transport. The crate has no PNG decoder,
+/// so the bot passes its own (`decode_png`). With a recorder, ads nobody understands are
+/// saved (the last captured PNG) to `artifacts/unknown/`.
+pub struct DeviceAd<'a, T, F>
+where
+    T: DeviceTransport,
+    F: FnMut(&[u8]) -> Option<RgbImage>,
+{
+    device: &'a Device<T>,
+    package: &'a str,
+    game_activities: &'a [&'a str],
+    decode_png: F,
+    recorder: Option<&'a mut UnknownRecorder>,
+    last_png: Vec<u8>,
+    started: Instant,
+    virtual_ms: Option<u64>,
+}
+
+impl<'a, T, F> DeviceAd<'a, T, F>
+where
+    T: DeviceTransport,
+    F: FnMut(&[u8]) -> Option<RgbImage>,
+{
+    pub fn new(
+        device: &'a Device<T>,
+        package: &'a str,
+        game_activities: &'a [&'a str],
+        decode_png: F,
+    ) -> Self {
+        Self {
+            device,
+            package,
+            game_activities,
+            decode_png,
+            recorder: None,
+            last_png: Vec::new(),
+            started: Instant::now(),
+            virtual_ms: None,
+        }
+    }
+
+    pub fn with_recorder(mut self, recorder: &'a mut UnknownRecorder) -> Self {
+        self.recorder = Some(recorder);
+        self
+    }
+
+    /// Sleeps advance a counter instead of blocking (dry runs and tests).
+    pub fn with_virtual_clock(mut self) -> Self {
+        self.virtual_ms = Some(0);
+        self
+    }
+}
+
+impl<T, F> AdDevice for DeviceAd<'_, T, F>
+where
+    T: DeviceTransport,
+    F: FnMut(&[u8]) -> Option<RgbImage>,
+{
+    type Error = TransportError;
+
+    fn focus(&mut self) -> Result<Focus, TransportError> {
+        self.device.focus(self.package, self.game_activities)
+    }
+
+    fn capture(&mut self) -> Result<RgbImage, TransportError> {
+        let png = self.device.screencap_png()?;
+        let img =
+            (self.decode_png)(&png).ok_or(TransportError::InvalidScreencap { len: png.len() })?;
+        self.last_png = png;
+        Ok(img)
+    }
+
+    fn tap(&mut self, x: i32, y: i32) -> Result<(), TransportError> {
+        self.device.tap(x, y)
+    }
+
+    fn back(&mut self) -> Result<(), TransportError> {
+        self.device.keyevent_back()
+    }
+
+    fn return_to_game(&mut self) -> Result<(), TransportError> {
+        self.device.launch(self.package)
+    }
+
+    fn sleep_ms(&mut self, ms: u64) {
+        match &mut self.virtual_ms {
+            Some(now) => *now += ms,
+            None => std::thread::sleep(Duration::from_millis(ms)),
+        }
+    }
+
+    fn now_ms(&mut self) -> u64 {
+        self.virtual_ms
+            .unwrap_or_else(|| self.started.elapsed().as_millis() as u64)
+    }
+
+    fn record_unknown(&mut self, _frame: &RgbImage, reason: &str, detail: &str) {
+        if let Some(rec) = self.recorder.as_deref_mut() {
+            rec.record(epoch_ms(), &self.last_png, reason, detail);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +321,7 @@ pub fn handle_ad_focus<D: AdDevice>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::mock::{MockTransport, PNG};
     use crate::vision::fixtures::{draw_disc, draw_x, WHITE};
     use std::collections::VecDeque;
 
@@ -340,5 +449,76 @@ mod tests {
             dev.taps
         );
         assert_eq!(dev.backs, cfg.max_back_presses + 1);
+    }
+
+    const AD_FOCUS: &str = "  mFocusedApp=ActivityRecord{495 u0 com.example.game/com.applovin.adview.AppLovinFullscreenActivity t19}";
+    const GAME_FOCUS: &str =
+        "  mFocusedApp=ActivityRecord{2 u0 com.example.game/com.unity3d.player.UnityPlayerActivity t19}";
+
+    fn tapped(calls: &[String]) -> Vec<(i32, i32)> {
+        calls
+            .iter()
+            .filter_map(|c| c.strip_prefix("shell:input tap "))
+            .filter_map(|xy| {
+                let (x, y) = xy.split_once(' ')?;
+                Some((x.parse().ok()?, y.parse().ok()?))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn device_ad_closes_an_ad_through_a_transport() {
+        let mock = MockTransport::new()
+            .on(
+                "dumpsys window",
+                vec![
+                    Ok(AD_FOCUS.as_bytes().to_vec()),
+                    Ok(GAME_FOCUS.as_bytes().to_vec()),
+                ],
+            )
+            .on("screencap -p", vec![Ok(PNG.to_vec())])
+            .text("input tap", "");
+        let device = Device::from_transport(mock);
+        let mut frame = RgbImage::new(540, 960, WHITE);
+        draw_x(&mut frame, 500, 50, 10);
+        let acts = ["UnityPlayer"];
+        let mut ad = DeviceAd::new(&device, "com.example.game", &acts, |png: &[u8]| {
+            (png == PNG).then(|| frame.clone())
+        })
+        .with_virtual_clock();
+        let out = handle_ad_focus(&mut ad, &AdConfig::default(), &mut SeededRng::new(2));
+        assert!(matches!(out, Ok(AdOutcome::Closed { .. })), "{out:?}");
+        let taps = tapped(&device.transport.calls());
+        assert_eq!(taps.len(), 1);
+        assert!(near(taps[0], 500, 50), "{taps:?}");
+    }
+
+    #[test]
+    fn device_ad_records_unknown_ads_with_the_captured_png() {
+        let artifacts = std::env::temp_dir().join(format!("adds-devad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&artifacts);
+        let mock = MockTransport::new()
+            .text("dumpsys window", AD_FOCUS)
+            .on("screencap -p", vec![Ok(PNG.to_vec())])
+            .text("input", "");
+        let device = Device::from_transport(mock);
+        let mut rec = UnknownRecorder::new(&artifacts, 60_000);
+        let acts = ["UnityPlayer"];
+        let mut ad = DeviceAd::new(&device, "com.example.game", &acts, |_: &[u8]| {
+            Some(RgbImage::new(120, 200, WHITE))
+        })
+        .with_recorder(&mut rec)
+        .with_virtual_clock();
+        let out = handle_ad_focus(&mut ad, &AdConfig::default(), &mut SeededRng::new(4));
+        assert!(matches!(out, Ok(AdOutcome::GaveUp { .. })), "{out:?}");
+        let recorded = rec.take_recorded();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].reason, "ad_without_known_control");
+        assert_eq!(std::fs::read(&recorded[0].path).ok().as_deref(), Some(PNG));
+        assert!(device
+            .transport
+            .calls()
+            .contains(&"shell:input keyevent 4".to_string()));
+        let _ = std::fs::remove_dir_all(&artifacts);
     }
 }
