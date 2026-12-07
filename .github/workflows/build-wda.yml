@@ -1,0 +1,280 @@
+# Builds an UNSIGNED WebDriverAgent runner IPA for real iPhones and publishes it, with
+# SHA256SUMS.txt, to a release of this (private) repository.
+#
+# - Manual only (workflow_dispatch). Nothing here runs on push, pull request or a schedule.
+# - Source: appium/appium-ios packages/webdriveragent at a pinned, reviewed tag. Upstream
+#   moved WDA development there; appium/WebDriverAgent now only hosts prebuilt downloads.
+# - Packaging follows upstream's real-device rule (Scripts/ci/build-real.sh at the pinned
+#   tag): everything in WebDriverAgentRunner-Runner.app/Frameworks/ is dropped, so the
+#   runner loads XCTest from the device's developer disk image; WebDriverAgentLib.framework
+#   stays in PlugIns/WebDriverAgentRunner.xctest/Frameworks/.
+# - The IPA is unsigned. SideStore (or iloader) signs it on the user's side with their free
+#   Apple Account. No Apple credentials or certificates exist in this workflow.
+# - The build job is read-only; only the publish job can write (create the release).
+#
+# Setup and verification steps for users: docs/ios-setup.md. Host details and the verified
+# iOS ceiling: protocols/ios-host.md.
+
+name: Build unsigned WDA IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      wda_ref:
+        description: "appium/appium-ios tag to build (default: the pinned, reviewed tag)"
+        type: string
+        required: false
+        default: "appium-webdriveragent@17.2.1"
+      release_tag:
+        description: "Release tag to create in this repo (empty: wda-<WDA version>)"
+        type: string
+        required: false
+        default: ""
+      draft:
+        description: "Create the release as a draft"
+        type: boolean
+        required: false
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: build-wda
+  cancel-in-progress: false
+
+env:
+  WDA_REPO: appium/appium-ios
+  WDA_SUBDIR: packages/webdriveragent
+  # Pinned source: tag appium-webdriveragent@17.2.1 (2026-12-02) -> this commit.
+  WDA_PINNED_REF: appium-webdriveragent@17.2.1
+  WDA_PINNED_COMMIT: 50c11099e425c5f8c08a09d99c706767333fb5f1
+  # Upstream builds its real-device runner with Xcode 16.4 on macos-15 and warns against
+  # Xcode 26.4+ (it can raise the effective minimum iOS). The macos-15 image ships 16.4.
+  XCODE_APP: /Applications/Xcode_16.4.app
+  ARTIFACT_NAME: wda-unsigned-ipa
+
+jobs:
+  build:
+    name: Build and package (unsigned)
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      ipa: ${{ steps.package.outputs.ipa }}
+      bundle_id: ${{ steps.verify.outputs.bundle_id }}
+      xcode: ${{ steps.xcode.outputs.xcode }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+    steps:
+      - name: Validate inputs
+        env:
+          WDA_REF: ${{ inputs.wda_ref }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$WDA_REF" =~ ^[A-Za-z0-9._@/-]{1,100}$ ]] || { echo "::error::invalid wda_ref"; exit 1; }
+          if [[ -n "$RELEASE_TAG" && ! "$RELEASE_TAG" =~ ^[A-Za-z0-9._-]{1,100}$ ]]; then
+            echo "::error::invalid release_tag"; exit 1
+          fi
+          if [[ "$WDA_REF" != "$WDA_PINNED_REF" ]]; then
+            echo "::warning::Building unpinned ref $WDA_REF (pinned: $WDA_PINNED_REF). Review it and update protocols/ios-host.md before use."
+          fi
+
+      - name: Check out WebDriverAgent source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: appium/appium-ios
+          ref: ${{ inputs.wda_ref }}
+          path: wda-src
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: packages/webdriveragent
+
+      - name: Verify source and read version
+        id: meta
+        working-directory: wda-src
+        env:
+          WDA_REF: ${{ inputs.wda_ref }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          if [[ "$WDA_REF" == "$WDA_PINNED_REF" && "$commit" != "$WDA_PINNED_COMMIT" ]]; then
+            echo "::error::$WDA_PINNED_REF resolves to $commit, expected $WDA_PINNED_COMMIT"
+            exit 1
+          fi
+          version=$(node -p "require('./$WDA_SUBDIR/package.json').version")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::unexpected WDA version '$version'"; exit 1; }
+          tag="${RELEASE_TAG:-wda-$version}"
+          echo "Building $WDA_REPO@$WDA_REF ($commit), WebDriverAgent $version -> release $tag"
+          {
+            echo "commit=$commit"
+            echo "version=$version"
+            echo "release_tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Select Xcode
+        id: xcode
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+          echo "xcode=$(xcodebuild -version | head -n 1 | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - name: Build WebDriverAgentRunner for generic iOS (code signing off)
+        working-directory: wda-src/${{ env.WDA_SUBDIR }}
+        run: |
+          set -uo pipefail
+          # Upstream retries this build up to 3 times; transient xcodebuild failures happen.
+          for attempt in 1 2 3; do
+            echo "::group::xcodebuild build-for-testing (attempt $attempt)"
+            if xcodebuild clean build-for-testing \
+                -project WebDriverAgent.xcodeproj \
+                -scheme WebDriverAgentRunner \
+                -destination "generic/platform=iOS" \
+                -derivedDataPath "$RUNNER_TEMP/wda-dd" \
+                CODE_SIGNING_ALLOWED=NO \
+                CODE_SIGNING_REQUIRED=NO \
+                CODE_SIGN_IDENTITY="" \
+                AD_HOC_CODE_SIGNING_ALLOWED=NO \
+                ARCHS=arm64; then
+              echo "::endgroup::"
+              exit 0
+            fi
+            echo "::endgroup::"
+            echo "::warning::xcodebuild attempt $attempt failed"
+          done
+          exit 1
+
+      - name: Package unsigned IPA
+        id: package
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          app_src="$RUNNER_TEMP/wda-dd/Build/Products/Debug-iphoneos/WebDriverAgentRunner-Runner.app"
+          test -d "$app_src" || { echo "::error::runner app not found at $app_src"; exit 1; }
+          stage="$RUNNER_TEMP/ipa-stage"
+          rm -rf "$stage" && mkdir -p "$stage/Payload"
+          app="$stage/Payload/WebDriverAgentRunner-Runner.app"
+          ditto "$app_src" "$app"
+          # Real-device rule from upstream build-real.sh: drop everything in the runner's
+          # top-level Frameworks/ (embedded XCTest copies such as XC*.framework,
+          # Testing.framework, libXCTestSwiftSupport.dylib, and any future additions).
+          echo "Removing from Frameworks/:"
+          if [ -d "$app/Frameworks" ]; then
+            find "$app/Frameworks" -mindepth 1 -maxdepth 1 -print
+            find "$app/Frameworks" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          ipa="WebDriverAgentRunner-${VERSION}-unsigned.ipa"
+          (cd "$stage" && zip -qry -X "$GITHUB_WORKSPACE/dist/$ipa" Payload)
+          echo "ipa=$ipa" >> "$GITHUB_OUTPUT"
+          ls -l "$GITHUB_WORKSPACE/dist"
+
+      - name: Verify IPA structure
+        id: verify
+        env:
+          IPA: ${{ steps.package.outputs.ipa }}
+        run: |
+          set -euo pipefail
+          check="$RUNNER_TEMP/ipa-check"
+          rm -rf "$check" && mkdir -p "$check"
+          unzip -q "dist/$IPA" -d "$check"
+          app="$check/Payload/WebDriverAgentRunner-Runner.app"
+          test -s "$app/Info.plist" || { echo "::error::missing or empty Info.plist"; exit 1; }
+          bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
+          exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
+          test -s "$app/$exe" || { echo "::error::missing executable $exe"; exit 1; }
+          lipo -archs "$app/$exe" | grep -qw arm64 || { echo "::error::executable is not arm64"; exit 1; }
+          xct="$app/PlugIns/WebDriverAgentRunner.xctest"
+          test -s "$xct/Info.plist" || { echo "::error::missing WebDriverAgentRunner.xctest"; exit 1; }
+          test -d "$xct/Frameworks/WebDriverAgentLib.framework" || { echo "::error::missing WebDriverAgentLib.framework"; exit 1; }
+          if [ -d "$app/Frameworks" ] && [ -n "$(find "$app/Frameworks" -mindepth 1 -print -quit)" ]; then
+            echo "::error::Frameworks/ still has content:"; find "$app/Frameworks" -mindepth 1; exit 1
+          fi
+          leftover=$(find "$app" -maxdepth 2 \( -name 'XC*.framework' -o -name 'Testing.framework' -o -name 'libXCTestSwiftSupport.dylib' \) -print)
+          [ -z "$leftover" ] || { echo "::error::embedded XCTest frameworks remain: $leftover"; exit 1; }
+          if codesign -v "$app" 2>/dev/null; then
+            echo "::warning::the runner app carries a valid code signature; expected unsigned"
+          fi
+          echo "CFBundleIdentifier=$bundle_id CFBundleExecutable=$exe"
+          echo "bundle_id=$bundle_id" >> "$GITHUB_OUTPUT"
+
+      - name: Write SHA256SUMS.txt
+        working-directory: dist
+        env:
+          IPA: ${{ steps.package.outputs.ipa }}
+        run: |
+          set -euo pipefail
+          shasum -a 256 "$IPA" > SHA256SUMS.txt
+          shasum -a 256 -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: |
+            dist/${{ steps.package.outputs.ipa }}
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: dist
+
+      - name: Re-verify checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS.txt
+          ls -l
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.release_tag }}
+          IPA: ${{ needs.build.outputs.ipa }}
+          VERSION: ${{ needs.build.outputs.version }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+          BUNDLE_ID: ${{ needs.build.outputs.bundle_id }}
+          XCODE: ${{ needs.build.outputs.xcode }}
+          WDA_REF: ${{ inputs.wda_ref }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::release $TAG already exists; pass a different release_tag"
+            exit 1
+          fi
+          sha=$(cut -d' ' -f1 dist/SHA256SUMS.txt)
+          cat > notes.md <<EOF
+          Unsigned WebDriverAgent runner for real iPhones (preinstalled-WDA layout).
+
+          - Source: \`$WDA_REPO\` \`$WDA_REF\` (commit \`$COMMIT\`), WebDriverAgent $VERSION
+          - Built with Xcode $XCODE on macos-15, \`build-for-testing\`, code signing off, arm64
+          - Runner \`Frameworks/\` emptied (XCTest is loaded from the device's developer disk image)
+          - Bundle id before signing: \`$BUNDLE_ID\`. SideStore appends your team id; read the
+            installed id with \`ios apps --udid=<UDID>\`.
+          - SHA-256 of \`$IPA\`: \`$sha\`
+
+          Not signed. Install it with SideStore as described in docs/ios-setup.md.
+          EOF
+          args=(--title "WebDriverAgent $VERSION (unsigned)" --notes-file notes.md --target "$GITHUB_SHA" --latest=false)
+          if [ "$DRAFT" = "true" ]; then args+=(--draft); fi
+          gh release create "$TAG" "dist/$IPA" dist/SHA256SUMS.txt "${args[@]}"

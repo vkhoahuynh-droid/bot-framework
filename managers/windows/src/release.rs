@@ -732,6 +732,56 @@ pub mod fake {
         }
     }
 
+    impl GitHubWrite for std::sync::Arc<FakeGitHub> {
+        fn has_token(&self) -> bool {
+            self.as_ref().has_token()
+        }
+        fn find_draft_release(&self, repo: &str, tag: &str) -> Result<Option<Release>, String> {
+            self.as_ref().find_draft_release(repo, tag)
+        }
+        fn create_draft_release(
+            &self,
+            repo: &str,
+            tag: &str,
+            name: &str,
+            body: &str,
+        ) -> Result<Release, String> {
+            self.as_ref().create_draft_release(repo, tag, name, body)
+        }
+        fn delete_asset(&self, repo: &str, asset_id: u64) -> Result<(), String> {
+            self.as_ref().delete_asset(repo, asset_id)
+        }
+        fn upload_asset(
+            &self,
+            repo: &str,
+            release_id: u64,
+            name: &str,
+            content_type: &str,
+            bytes: &[u8],
+        ) -> Result<ReleaseAsset, String> {
+            self.as_ref()
+                .upload_asset(repo, release_id, name, content_type, bytes)
+        }
+        fn ensure_label(&self, repo: &str, name: &str, c: &str, d: &str) -> Result<(), String> {
+            self.as_ref().ensure_label(repo, name, c, d)
+        }
+        fn open_issues(&self, repo: &str, label: &str) -> Result<Vec<Issue>, String> {
+            self.as_ref().open_issues(repo, label)
+        }
+        fn create_issue(
+            &self,
+            repo: &str,
+            title: &str,
+            body: &str,
+            labels: &[String],
+        ) -> Result<Issue, String> {
+            self.as_ref().create_issue(repo, title, body, labels)
+        }
+        fn comment_issue(&self, repo: &str, number: u64, body: &str) -> Result<(), String> {
+            self.as_ref().comment_issue(repo, number, body)
+        }
+    }
+
     /// Lets a test keep publishing releases after the manager took its source.
     impl ReleaseSource for std::sync::Arc<FakeSource> {
         fn list_releases(&self, repo: &str) -> Result<Vec<Release>, String> {

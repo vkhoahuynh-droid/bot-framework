@@ -172,8 +172,14 @@ pub fn run_with_timeout<S: AsRef<OsStr>>(
     timeout: Duration,
 ) -> io::Result<CmdOutput> {
     let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
+    cmd.args(args);
+    run_command_with_timeout(cmd, timeout)
+}
+
+/// Like `run_with_timeout` for a prepared command (working directory, environment). Stdio is
+/// set here: no stdin, both outputs captured.
+pub fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> io::Result<CmdOutput> {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     hide_and_detach(&mut cmd);
@@ -255,10 +261,21 @@ pub mod testutil {
     }
 
     pub type Handler = Box<dyn Fn(&Req) -> (u16, String) + Send + Sync>;
+    /// Like `Handler`, with a binary body (release asset downloads).
+    pub type BytesHandler = Box<dyn Fn(&Req) -> (u16, Vec<u8>) + Send + Sync>;
+    pub type Seen = std::sync::Arc<std::sync::Mutex<Vec<Req>>>;
 
     /// HTTP/1.1 stub server on 127.0.0.1: `handler` answers every request (status, JSON body).
     /// Returns its base URL and the requests it saw.
-    pub fn http_stub(handler: Handler) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Req>>>) {
+    pub fn http_stub(handler: Handler) -> (String, Seen) {
+        http_stub_bytes(Box::new(move |r| {
+            let (status, body) = handler(r);
+            (status, body.into_bytes())
+        }))
+    }
+
+    /// `http_stub` with binary response bodies.
+    pub fn http_stub_bytes(handler: BytesHandler) -> (String, Seen) {
         use std::io::{BufRead, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let base = format!("http://{}", listener.local_addr().expect("addr"));
@@ -297,11 +314,13 @@ pub mod testutil {
                 };
                 let (status, resp_body) = handler(&req);
                 log.lock().expect("lock").push(req);
-                let resp = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                let mut resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     resp_body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
+                )
+                .into_bytes();
+                resp.extend_from_slice(&resp_body);
+                let _ = stream.write_all(&resp);
             }
         });
         (base, seen)

@@ -62,6 +62,122 @@ pub struct Config {
     /// Phase 3: post-update health gate with automatic rollback (on by default).
     #[serde(default)]
     pub health_check: HealthCheckConfig,
+    /// Phase 5: iPhones through go-ios and a preinstalled WebDriverAgent (off by default).
+    #[serde(default)]
+    pub ios: IosConfig,
+}
+
+/// The installed WDA runner's default bundle id before SideStore appends its team id.
+pub const DEFAULT_WDA_BUNDLE_ID: &str = "com.facebook.WebDriverAgentRunner.xctrunner";
+/// Ports the go-ios tunnel agent may use per device: the info port plus its userspace
+/// listeners (`protocols/ios-host.md` §4.4).
+pub const TUNNEL_BLOCK: u16 = 16;
+
+/// `ios` in `manager.json` (`protocols/ios-host.md`, `docs/ios-setup.md`). The manager never
+/// handles Apple credentials and never signs anything.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct IosConfig {
+    pub enabled: bool,
+    /// Pinned go-ios v1.3.2 `ios.exe` (a bare name is looked up on PATH).
+    pub tool_path: String,
+    /// Optional pinned pymobiledevice3 11.70.0, used only for `provision list` (signing expiry).
+    pub provision_tool_path: Option<String>,
+    /// Host ports for WDA forwards, one per iPhone.
+    pub wda_port_range: [u16; 2],
+    /// Tunnel-agent ports: a block of 16 per iPhone (info port plus userspace listeners).
+    pub tunnel_port_range: [u16; 2],
+    /// Runner bundle id as built (SideStore usually appends `.<TEAMID>`).
+    pub wda_bundle_id: String,
+    /// SideStore's team-id suffix, if known: the runner is then `<wda_bundle_id>.<suffix>`.
+    pub wda_bundle_suffix: Option<String>,
+    /// Developer disk image cache. Default `<data_dir>/ios/devimages`; a relative path is
+    /// resolved against `data_dir`.
+    pub ddi_cache_dir: Option<PathBuf>,
+    /// Warn when WDA's signature expires within this many hours.
+    pub expiry_warn_hours: u64,
+}
+
+impl Default for IosConfig {
+    fn default() -> Self {
+        IosConfig {
+            enabled: false,
+            tool_path: "ios".into(),
+            provision_tool_path: None,
+            wda_port_range: [8100, 8199],
+            tunnel_port_range: [61100, 61900],
+            wda_bundle_id: DEFAULT_WDA_BUNDLE_ID.into(),
+            wda_bundle_suffix: None,
+            ddi_cache_dir: None,
+            expiry_warn_hours: 24,
+        }
+    }
+}
+
+impl IosConfig {
+    /// Runner ids to prefer, most specific first: `<id>.<suffix>` (when set), then `<id>`.
+    pub fn preferred_runner_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(s) = &self.wda_bundle_suffix {
+            out.push(format!("{}.{s}", self.wda_bundle_id));
+        }
+        out.push(self.wda_bundle_id.clone());
+        out
+    }
+
+    /// How many iPhones the port ranges have room for.
+    pub fn device_slots(&self) -> usize {
+        let len = |r: [u16; 2]| usize::from(r[1].saturating_sub(r[0])) + 1;
+        let wda = len(self.wda_port_range);
+        let tunnel = len(self.tunnel_port_range) / usize::from(TUNNEL_BLOCK);
+        wda.min(tunnel)
+    }
+
+    fn validate(&self, errors: &mut Vec<String>) {
+        if self.tool_path.trim().is_empty() {
+            errors.push("ios.tool_path is empty".into());
+        }
+        if self
+            .provision_tool_path
+            .as_ref()
+            .is_some_and(|p| p.trim().is_empty())
+        {
+            errors.push("ios.provision_tool_path is empty (leave it out to disable)".into());
+        }
+        let range = |name: &str, r: [u16; 2], min_len: u32, errors: &mut Vec<String>| {
+            if r[0] > r[1] {
+                errors.push(format!("ios.{name} start must not be above its end"));
+            } else if r[0] < 1024 {
+                errors.push(format!("ios.{name} must start at 1024 or above"));
+            } else if u32::from(r[1] - r[0]) + 1 < min_len {
+                errors.push(format!("ios.{name} must hold at least {min_len} ports"));
+            }
+        };
+        range("wda_port_range", self.wda_port_range, 1, errors);
+        range(
+            "tunnel_port_range",
+            self.tunnel_port_range,
+            u32::from(TUNNEL_BLOCK),
+            errors,
+        );
+        let (w, t) = (self.wda_port_range, self.tunnel_port_range);
+        if w[0] <= t[1] && t[0] <= w[1] {
+            errors.push("ios.wda_port_range and ios.tunnel_port_range overlap".into());
+        }
+        if !crate::manifest::is_bundle_id(&self.wda_bundle_id) {
+            errors.push("ios.wda_bundle_id must be a bundle identifier".into());
+        }
+        if let Some(s) = &self.wda_bundle_suffix {
+            if s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                errors.push(
+                    "ios.wda_bundle_suffix must be letters, digits or '-' (a team id)".into(),
+                );
+            }
+        }
+        if self.expiry_warn_hours == 0 || self.expiry_warn_hours > 24 * 7 {
+            errors.push("ios.expiry_warn_hours must be between 1 and 168".into());
+        }
+    }
 }
 
 /// Outcomes a run can end with (contract exit names plus the manager's own).
@@ -266,6 +382,15 @@ impl Config {
             .unwrap_or_else(|| PathBuf::from("data"))
     }
 
+    /// Developer disk image cache (`ios.ddi_cache_dir`, default `<data_dir>/ios/devimages`).
+    pub fn ios_ddi_dir(&self) -> PathBuf {
+        match &self.ios.ddi_cache_dir {
+            Some(d) if d.is_absolute() => d.clone(),
+            Some(d) => self.data_dir().join(d),
+            None => self.data_dir().join("ios").join("devimages"),
+        }
+    }
+
     pub fn bot(&self, name: &str) -> Option<&BotConfig> {
         self.bots.iter().find(|b| b.name == name)
     }
@@ -331,9 +456,9 @@ impl Config {
                 errors.push(format!("{p}: repo must be owner/repo"));
             }
             if let Some(m) = &b.input_mode {
-                if !matches!(m.as_str(), "auto" | "inject" | "root-evdev" | "adb") {
+                if !matches!(m.as_str(), "auto" | "inject" | "root-evdev" | "adb" | "wda") {
                     errors.push(format!(
-                        "{p}: input_mode must be auto, inject, root-evdev or adb"
+                        "{p}: input_mode must be auto, inject, root-evdev, adb or wda"
                     ));
                 }
             }
@@ -388,6 +513,7 @@ impl Config {
         }
         self.fix_loop.validate(&mut errors);
         self.health_check.validate(&mut errors);
+        self.ios.validate(&mut errors);
         if errors.is_empty() {
             Ok(())
         } else {
@@ -527,6 +653,83 @@ mod tests {
         assert!(cfg.fix_loop.diagnostics_repo.is_some());
         assert_eq!(cfg.health_check, HealthCheckConfig::default());
         assert_eq!(fw.target_level, Some(0), "0 in the example means no target");
+        assert!(!cfg.ios.enabled, "the example ships with iOS off");
+        assert_eq!(cfg.ios.tool_path, "ios");
+        assert_eq!(cfg.ios.wda_port_range, [8100, 8199]);
+        assert_eq!(cfg.ios.tunnel_port_range, [61100, 61900]);
+        assert_eq!(cfg.ios.wda_bundle_id, DEFAULT_WDA_BUNDLE_ID);
+        assert_eq!(cfg.ios.provision_tool_path, None);
+        assert_eq!(cfg.ios.expiry_warn_hours, 24);
+    }
+
+    #[test]
+    fn ios_section_defaults_and_overrides() {
+        let cfg = Config::parse(r#"{"bots":[{"name":"a","repo":"o/a"}]}"#).expect("cfg");
+        assert_eq!(cfg.ios, IosConfig::default());
+        assert!(!cfg.ios.enabled);
+        assert_eq!(
+            cfg.ios.device_slots(),
+            50,
+            "100 WDA ports, 801/16 tunnel blocks"
+        );
+        assert_eq!(
+            cfg.ios.preferred_runner_ids(),
+            vec!["com.facebook.WebDriverAgentRunner.xctrunner"]
+        );
+        let mut c = cfg.clone();
+        c.data_dir = Some(PathBuf::from(r"C:\m\data"));
+        assert_eq!(c.ios_ddi_dir(), PathBuf::from(r"C:\m\data\ios\devimages"));
+
+        let cfg = Config::parse(
+            r#"{"bots":[{"name":"a","repo":"o/a","input_mode":"wda"}],
+                "ios":{"enabled":true,"tool_path":"C:\\tools\\go-ios\\1.3.2\\ios.exe",
+                       "provision_tool_path":"C:\\venv\\Scripts\\pymobiledevice3.exe",
+                       "wda_port_range":[8100,8101],"tunnel_port_range":[61100,61131],
+                       "wda_bundle_suffix":"AB12CD34EF","ddi_cache_dir":"ddi","expiry_warn_hours":48}}"#,
+        )
+        .expect("ios cfg");
+        assert!(cfg.ios.enabled);
+        assert_eq!(cfg.bots[0].input_mode.as_deref(), Some("wda"));
+        assert_eq!(cfg.ios.device_slots(), 2);
+        assert_eq!(
+            cfg.ios.preferred_runner_ids(),
+            vec![
+                "com.facebook.WebDriverAgentRunner.xctrunner.AB12CD34EF",
+                "com.facebook.WebDriverAgentRunner.xctrunner"
+            ]
+        );
+        assert_eq!(cfg.ios_ddi_dir(), PathBuf::from("data").join("ddi"));
+    }
+
+    #[test]
+    fn rejects_bad_ios_sections() {
+        let cases = [
+            (
+                r#"{"wda_port_range":[8200,8100]}"#,
+                "start must not be above",
+            ),
+            (r#"{"wda_port_range":[80,90]}"#, "1024"),
+            (
+                r#"{"tunnel_port_range":[61100,61110]}"#,
+                "at least 16 ports",
+            ),
+            (
+                r#"{"wda_port_range":[61100,61101],"tunnel_port_range":[61100,61200]}"#,
+                "overlap",
+            ),
+            (r#"{"tool_path":" "}"#, "tool_path is empty"),
+            (r#"{"provision_tool_path":""}"#, "provision_tool_path"),
+            (r#"{"wda_bundle_id":"wda"}"#, "wda_bundle_id"),
+            (r#"{"wda_bundle_suffix":"AB.CD"}"#, "wda_bundle_suffix"),
+            (r#"{"expiry_warn_hours":0}"#, "expiry_warn_hours"),
+            (r#"{"apple_id":"x"}"#, "unknown field"),
+            (r#"{"wda_port_range":[8100]}"#, "invalid length"),
+        ];
+        for (ios, expected) in cases {
+            let text = format!(r#"{{"bots":[{{"name":"a","repo":"o/a"}}],"ios":{ios}}}"#);
+            let err = Config::parse(&text).expect_err(&text);
+            assert!(err.contains(expected), "{text}: {err}");
+        }
     }
 
     #[test]

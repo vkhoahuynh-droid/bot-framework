@@ -3,12 +3,17 @@
 
 use crate::collect::{Collector, RunContext, RunRecord};
 use crate::config::{BotConfig, Channel, Config};
-use crate::devices::{self, check_gates, Adb, DeviceEntry, Gate, RootInfo};
+use crate::devices::{self, check_gates, check_ios_gates, Adb, DeviceEntry, Gate, RootInfo};
+use crate::ios::{
+    check_ios_version, expired_text, find_runner, fmt_utc, version_warning, IosDevice, IosHost,
+    SigningStatus, VersionCheck,
+};
 use crate::log;
-use crate::manifest::PLATFORM;
+use crate::manifest::{PLATFORM, PLATFORM_IOS};
 use crate::release::{GitHubWrite, ReleaseSource};
 use crate::runner::{run_bot, RunSpec, REPORT_FILE};
-use crate::store::{verdict, HealthEvent, Store, SyncOutcome};
+use crate::store::{verdict, HealthEvent, Store, SyncOutcome, Verdict};
+use crate::triage;
 use crate::util::safe_component;
 use std::collections::HashMap;
 use std::fs;
@@ -27,6 +32,7 @@ pub struct Manager {
     pub store: Store,
     pub collector: Collector,
     pub adb: Box<dyn Adb>,
+    pub ios: Option<IosHost>,
     pub source: Box<dyn ReleaseSource>,
     /// GitHub writes for the fix loop (bundles and issues). `None` until `with_github`.
     pub github: Option<Box<dyn GitHubWrite>>,
@@ -34,6 +40,18 @@ pub struct Manager {
     pub secrets: Vec<String>,
     /// One fix-loop report pass at a time.
     pub report_lock: Mutex<()>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeviceKind {
+    Android,
+    Ios,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Target {
+    pub serial: String,
+    pub kind: DeviceKind,
 }
 
 /// A gate-checked bot command for one device.
@@ -56,6 +74,7 @@ pub enum Prepared {
 impl Manager {
     pub fn new(cfg: Config, adb: Box<dyn Adb>, source: Box<dyn ReleaseSource>) -> Self {
         let data_dir = cfg.data_dir();
+        let ios = cfg.ios.enabled.then(|| IosHost::from_config(&cfg));
         Manager {
             store: Store::new(&data_dir, MANAGER_VERSION)
                 .with_health_check(cfg.health_check.clone()),
@@ -63,11 +82,18 @@ impl Manager {
             data_dir,
             cfg,
             adb,
+            ios,
             source,
             github: None,
             secrets: Vec::new(),
             report_lock: Mutex::new(()),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_ios(mut self, ios: IosHost) -> Self {
+        self.ios = Some(ios);
+        self
     }
 
     pub fn with_github(mut self, github: Box<dyn GitHubWrite>, secrets: Vec<String>) -> Self {
@@ -148,6 +174,26 @@ impl Manager {
             .collect()
     }
 
+    /// USB iPhones via `go-ios` (empty when `ios` is not enabled/configured).
+    pub fn discover_ios(&self) -> Result<Vec<IosDevice>, String> {
+        match &self.ios {
+            Some(ios) => ios.discover(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Paired USB iPhones the manager may use (respecting `devices` enablement in `manager.json`).
+    pub fn ios_targets(&self, found: &[IosDevice]) -> Vec<String> {
+        found
+            .iter()
+            .filter(|d| d.online())
+            .filter(|d| {
+                self.cfg.devices.is_empty() || self.cfg.device(&d.udid).is_some_and(|c| c.enabled)
+            })
+            .map(|d| d.udid.clone())
+            .collect()
+    }
+
     /// Bots configured to run on a device.
     pub fn bots_for(&self, serial: &str, only: Option<&str>) -> Vec<&BotConfig> {
         let dev = self.cfg.device(serial);
@@ -184,6 +230,20 @@ impl Manager {
                     continue;
                 }
             };
+            let Some(plat) = installed.for_platform(PLATFORM) else {
+                out.push(Prepared::Skip {
+                    bot: bot.name.clone(),
+                    reason: format!("no {PLATFORM} build in this release"),
+                });
+                continue;
+            };
+            let Some(package) = installed.manifest.package.as_deref() else {
+                out.push(Prepared::Skip {
+                    bot: bot.name.clone(),
+                    reason: "manifest has no Android package".into(),
+                });
+                continue;
+            };
             let root = root
                 .get_or_insert_with(|| {
                     devices::detect_root(
@@ -193,10 +253,9 @@ impl Manager {
                     )
                 })
                 .clone();
-            let package = installed.manifest.package.clone();
             let code = *codes
-                .entry(package.clone())
-                .or_insert_with(|| devices::version_code(self.adb.as_ref(), serial, &package));
+                .entry(package.to_string())
+                .or_insert_with(|| devices::version_code(self.adb.as_ref(), serial, package));
             let allow = dev_cfg.is_some_and(|d| d.allow_untested_version);
             let allow_untested = match check_gates(&installed.manifest, &root, code, allow) {
                 Gate::Run { allow_untested } => allow_untested,
@@ -246,7 +305,7 @@ impl Manager {
             if allow_untested {
                 args.push("--allow-untested-version".into());
             }
-            for (flag, path) in &installed.assets {
+            for (flag, path) in &plat.assets {
                 args.extend([flag.clone(), path.to_string_lossy().into_owned()]);
             }
             if let Some(flag) = &bot.persistent_data_dir {
@@ -267,7 +326,7 @@ impl Manager {
                 version: installed.version.clone(),
                 serial: serial.to_string(),
                 spec: RunSpec {
-                    program: installed.exe.clone(),
+                    program: plat.exe.clone(),
                     args,
                     run_dir,
                     max_run: Duration::from_secs(bot.max_run_secs),
@@ -276,6 +335,264 @@ impl Manager {
             })));
         }
         out
+    }
+
+    /// Checks iOS gates (pairing, iOS version, WDA signing expiry, game `CFBundleVersion`) and
+    /// ensures the per-device tunnel + WDA runner are up before building each `windows-ios` run.
+    pub fn prepare_ios(&self, udid: &str, bots: &[&BotConfig]) -> Vec<Prepared> {
+        let skip_all = |reason: String| -> Vec<Prepared> {
+            bots.iter()
+                .map(|b| Prepared::Skip {
+                    bot: b.name.clone(),
+                    reason: reason.clone(),
+                })
+                .collect()
+        };
+        let Some(ios) = &self.ios else {
+            return skip_all("iOS support is disabled".into());
+        };
+        let dev = ios.probe(udid);
+        if !dev.paired {
+            return skip_all(
+                dev.error
+                    .unwrap_or_else(|| "iPhone is not paired or trusted".into()),
+            );
+        }
+        if let Some(v) = dev.version() {
+            match check_ios_version(v) {
+                VersionCheck::Verified => {}
+                VersionCheck::AboveCeiling => {
+                    if let Some(w) = version_warning(v) {
+                        log!("ios", "{udid}: {w}");
+                    }
+                }
+                VersionCheck::TooOld => {
+                    return skip_all(
+                        version_warning(v)
+                            .unwrap_or_else(|| format!("iOS {v} is below the minimum")),
+                    );
+                }
+            }
+        }
+        let apps = match ios.apps(udid) {
+            Ok(a) => a,
+            Err(e) => return skip_all(e),
+        };
+        let runner = match find_runner(&apps, &ios.config().preferred_runner_ids()) {
+            Ok(r) => r,
+            Err(e) => return skip_all(e),
+        };
+        match ios.signing(udid, &runner) {
+            SigningStatus::Valid { .. } => {
+                if let Ok(Some(_)) = ios.pauses.clear(udid) {
+                    log!("ios", "{udid}: WDA signing valid again; unpaused");
+                }
+            }
+            SigningStatus::ExpiringSoon {
+                remaining_hours,
+                expires_at,
+            } => {
+                if let Ok(Some(_)) = ios.pauses.clear(udid) {
+                    log!("ios", "{udid}: WDA signing valid again; unpaused");
+                }
+                log!(
+                    "ios",
+                    "WARN {udid}: WDA signing expires {} ({remaining_hours} h left) — SideStore's \
+                     daily refresh was missed; run Refresh All Apps on the iPhone",
+                    fmt_utc(&expires_at)
+                );
+            }
+            SigningStatus::Expired { expires_at } => {
+                let detail = expired_text(&expires_at);
+                let exp_str = fmt_utc(&expires_at);
+                let _ = ios.pauses.pause(udid, &detail, &exp_str);
+                // Neutral `device` outcome in the health gate: signing expiry is never a bot bug
+                // and must never trigger auto-rollback or quarantine.
+                if self.cfg.health_check.enabled {
+                    for bot in bots {
+                        let ch = self.channel_for(udid, bot);
+                        if let Ok(inst) = self.store.installed(&bot.name, ch) {
+                            let _ = self.store.record_run(
+                                &bot.name,
+                                ch,
+                                &inst.version,
+                                &Verdict::Neutral,
+                            );
+                        }
+                    }
+                }
+                let already_reported = ios.pauses.get(udid).and_then(|p| p.issue).is_some();
+                if !already_reported {
+                    match triage::report_ios_signing_expired(
+                        self,
+                        udid,
+                        &dev.describe(),
+                        &runner,
+                        &exp_str,
+                        &detail,
+                    ) {
+                        Ok(Some((num, url))) => {
+                            let repo = self
+                                .cfg
+                                .fix_loop
+                                .diagnostics_repo
+                                .as_deref()
+                                .or_else(|| {
+                                    self.cfg
+                                        .bots
+                                        .iter()
+                                        .find(|b| b.enabled)
+                                        .map(|b| b.repo.as_str())
+                                })
+                                .unwrap_or("");
+                            let _ = ios.pauses.set_issue(udid, repo, num, &url);
+                            log!(
+                                "ios",
+                                "{udid}: paused (WDA signing expired); opened needs-human #{num} {url}"
+                            );
+                        }
+                        Ok(None) => log!("ios", "{udid}: paused ({detail})"),
+                        Err(e) => log!(
+                            "ios",
+                            "{udid}: paused ({detail}); failed to open needs-human issue: {e}"
+                        ),
+                    }
+                }
+                return skip_all(format!("paused: {detail}"));
+            }
+            SigningStatus::Unavailable(msg) => {
+                log!("ios", "{udid}: {msg}");
+            }
+        }
+
+        let dev_cfg = self.cfg.device(udid);
+        let allow = dev_cfg.is_some_and(|d| d.allow_untested_version);
+        let mut wda_url: Option<String> = None;
+        let mut out = Vec::new();
+        for bot in bots {
+            let channel = self.channel_for(udid, bot);
+            let installed = match self.store.installed(&bot.name, channel) {
+                Ok(i) => i,
+                Err(e) => {
+                    out.push(Prepared::Skip {
+                        bot: bot.name.clone(),
+                        reason: e,
+                    });
+                    continue;
+                }
+            };
+            let Some(plat) = installed.for_platform(PLATFORM_IOS) else {
+                out.push(Prepared::Skip {
+                    bot: bot.name.clone(),
+                    reason: format!("no {PLATFORM_IOS} build in this release"),
+                });
+                continue;
+            };
+            let game_ver = installed.manifest.ios.as_ref().and_then(|m| {
+                apps.iter()
+                    .find(|a| a.bundle_id == m.bundle_id)
+                    .and_then(|a| a.bundle_version.as_deref())
+            });
+            let allow_untested = match check_ios_gates(&installed.manifest, game_ver, allow) {
+                Gate::Run { allow_untested } => allow_untested,
+                Gate::Skip(reason) => {
+                    out.push(Prepared::Skip {
+                        bot: bot.name.clone(),
+                        reason,
+                    });
+                    continue;
+                }
+            };
+            let url = match &wda_url {
+                Some(u) => u.clone(),
+                None => match ios.ensure_wda(udid, &runner) {
+                    Ok(u) => {
+                        wda_url = Some(u.clone());
+                        u
+                    }
+                    Err(e) => {
+                        out.push(Prepared::Skip {
+                            bot: bot.name.clone(),
+                            reason: e,
+                        });
+                        continue;
+                    }
+                },
+            };
+
+            let run_id = new_run_id();
+            let run_dir = self
+                .data_dir
+                .join("runs")
+                .join(&bot.name)
+                .join(safe_component(udid))
+                .join(&run_id);
+            let mut args: Vec<String> = vec![
+                "--platform".into(),
+                PLATFORM_IOS.into(),
+                "--device".into(),
+                udid.into(),
+                "--wda-url".into(),
+                url,
+                "--input-mode".into(),
+                "wda".into(),
+            ];
+            if let Some(exe) = ios.tool_exe() {
+                args.extend(["--ios-tool".into(), exe.to_string_lossy().into_owned()]);
+            }
+            args.extend([
+                "--artifacts".into(),
+                run_dir.to_string_lossy().into_owned(),
+                "--report".into(),
+                run_dir.join(REPORT_FILE).to_string_lossy().into_owned(),
+            ]);
+            if let Some(n) = bot.max_levels {
+                args.extend(["--max-levels".into(), n.to_string()]);
+            }
+            if let Some(n) = bot.target_level.filter(|&n| n > 0) {
+                args.extend(["--target-level".into(), n.to_string()]);
+            }
+            if allow_untested {
+                args.push("--allow-untested-version".into());
+            }
+            for (flag, path) in &plat.assets {
+                args.extend([flag.clone(), path.to_string_lossy().into_owned()]);
+            }
+            if let Some(flag) = &bot.persistent_data_dir {
+                let dir = self
+                    .data_dir
+                    .join("persistent")
+                    .join(&bot.name)
+                    .join(safe_component(udid));
+                let _ = fs::create_dir_all(&dir);
+                args.extend([flag.clone(), dir.to_string_lossy().into_owned()]);
+            }
+            args.extend(bot.extra_args.iter().cloned());
+
+            out.push(Prepared::Run(Box::new(PreparedRun {
+                run_id,
+                bot: bot.name.clone(),
+                channel,
+                version: installed.version.clone(),
+                serial: udid.to_string(),
+                spec: RunSpec {
+                    program: plat.exe.clone(),
+                    args,
+                    run_dir,
+                    max_run: Duration::from_secs(bot.max_run_secs),
+                    stall_timeout: Duration::from_secs(bot.stall_timeout_secs),
+                },
+            })));
+        }
+        out
+    }
+
+    /// Prepares runs for either an Android serial or an iOS UDID.
+    pub fn prepare_target(&self, target: &Target, bots: &[&BotConfig]) -> Vec<Prepared> {
+        match target.kind {
+            DeviceKind::Android => self.prepare(&target.serial, bots),
+            DeviceKind::Ios => self.prepare_ios(&target.serial, bots),
+        }
     }
 
     /// Runs a prepared bot under the watchdog and collects its evidence.

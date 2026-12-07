@@ -46,5 +46,16 @@
     "min_success_runs": 1,
     "max_failures_before_rollback": 2,
     "rollback_on_outcomes": ["error", "bad_args", "stuck", "timeout"]
+  },
+  "ios": {
+    "enabled": false,
+    "tool_path": "ios",
+    "provision_tool_path": null,
+    "wda_port_range": [8100, 8199],
+    "tunnel_port_range": [61100, 61900],
+    "wda_bundle_id": "com.facebook.WebDriverAgentRunner.xctrunner",
+    "wda_bundle_suffix": null,
+    "ddi_cache_dir": null,
+    "expiry_warn_hours": 24
   }
 }

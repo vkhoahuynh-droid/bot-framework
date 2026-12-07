@@ -9,6 +9,7 @@ mod bundle;
 mod collect;
 mod config;
 mod devices;
+mod ios;
 mod manager;
 mod manifest;
 mod release;
@@ -36,7 +37,9 @@ const USAGE: &str = "\
 usage: bot-manager [--config <manager.json>] <command>
 
 commands:
-  devices                                  list adb devices, root and per-bot gates
+  devices                                  list adb and iOS devices, gates and signing state
+  ios doctor [--device <udid>]             check go-ios, usbmuxd, pairing, iOS version, DDI,
+                                           tunnel, WDA install, signing expiry and /status
   sync [--bot <name>]                      install the newest release of each bot channel
   rollback <bot> [--channel stable|beta]   switch a channel back to its previous version
   run-once [--bot <name>] [--device <serial>]
@@ -237,6 +240,11 @@ fn run(cli: Cli) -> Result<bool, String> {
             report_triage(&mgr, cli.dry_run)
         }
         "devices" => cmd_devices(&mgr),
+        "ios" => match cli.positional.first().map(String::as_str) {
+            Some("doctor") => cmd_ios_doctor(&mgr, cli.device.as_deref()),
+            Some(sub) => Err(format!("unknown ios subcommand {sub} (expected doctor)")),
+            None => Err("ios needs a subcommand (expected doctor)".into()),
+        },
         "run-once" => {
             let cancel = Arc::new(AtomicBool::new(false));
             let c = cancel.clone();
@@ -270,69 +278,181 @@ fn run(cli: Cli) -> Result<bool, String> {
     }
 }
 
+fn cmd_ios_doctor(mgr: &Manager, only: Option<&str>) -> Result<bool, String> {
+    let owned;
+    let host = match &mgr.ios {
+        Some(h) => h,
+        None => {
+            owned = ios::IosHost::from_config(&mgr.cfg);
+            &owned
+        }
+    };
+    let lines = host.doctor(only);
+    let mut ok = true;
+    for l in &lines {
+        if l.level == ios::Level::Fail {
+            ok = false;
+        }
+        let dev = l
+            .device
+            .as_deref()
+            .map(|d| format!("[{d}] "))
+            .unwrap_or_default();
+        println!("[{}] {dev}{}: {}", l.level.label(), l.check, l.detail);
+    }
+    Ok(ok)
+}
+
 fn cmd_devices(mgr: &Manager) -> Result<bool, String> {
-    let found = mgr.discover()?;
+    let found = match mgr.discover() {
+        Ok(f) => f,
+        Err(e) if mgr.ios.is_some() => {
+            eprintln!("adb discovery failed (continuing with iOS): {e}");
+            Vec::new()
+        }
+        Err(e) => return Err(e),
+    };
     if found.is_empty() {
         println!("no adb devices");
-        return Ok(true);
-    }
-    let targets = mgr.targets(&found);
-    for d in &found {
-        let managed = if targets.contains(&d.serial) {
-            "managed"
-        } else {
-            "ignored"
-        };
-        println!(
-            "{}  {}  {}  {}",
-            d.serial,
-            d.state,
-            d.model.as_deref().unwrap_or("-"),
-            if d.online() { managed } else { "-" }
-        );
-        if !d.online() {
-            continue;
-        }
-        let su = mgr.cfg.device(&d.serial).and_then(|c| c.su.as_deref());
-        let root = devices::detect_root(mgr.adb.as_ref(), &d.serial, su);
-        println!(
-            "    root: {}",
-            match (root.root, &root.su) {
-                (false, _) => "no".to_string(),
-                (true, None) => "yes (adbd)".to_string(),
-                (true, Some(s)) => format!("yes ({s})"),
-            }
-        );
-        for bot in mgr.bots_for(&d.serial, None) {
-            let channel = mgr.channel_for(&d.serial, bot);
-            let line = match mgr.store.installed(&bot.name, channel) {
-                Err(e) => e,
-                Ok(inst) => {
-                    let code =
-                        devices::version_code(mgr.adb.as_ref(), &d.serial, &inst.manifest.package);
-                    let allow = mgr
-                        .cfg
-                        .device(&d.serial)
-                        .is_some_and(|c| c.allow_untested_version);
-                    let gate = match devices::check_gates(&inst.manifest, &root, code, allow) {
-                        Gate::Run {
-                            allow_untested: false,
-                        } => "ready".to_string(),
-                        Gate::Run {
-                            allow_untested: true,
-                        } => "ready (untested game version)".to_string(),
-                        Gate::Skip(r) => format!("skip: {r}"),
-                    };
-                    format!(
-                        "{} {} [{}], game versionCode {}: {gate}",
-                        inst.version,
-                        channel.as_str(),
-                        inst.manifest.package,
-                        code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())
-                    )
-                }
+    } else {
+        let targets = mgr.targets(&found);
+        for d in &found {
+            let managed = if targets.contains(&d.serial) {
+                "managed"
+            } else {
+                "ignored"
             };
-            println!("    {}: {line}", bot.name);
+            println!(
+                "{}  {}  {}  {}",
+                d.serial,
+                d.state,
+                d.model.as_deref().unwrap_or("-"),
+                if d.online() { managed } else { "-" }
+            );
+            if !d.online() {
+                continue;
+            }
+            let su = mgr.cfg.device(&d.serial).and_then(|c| c.su.as_deref());
+            let root = devices::detect_root(mgr.adb.as_ref(), &d.serial, su);
+            println!(
+                "    root: {}",
+                match (root.root, &root.su) {
+                    (false, _) => "no".to_string(),
+                    (true, None) => "yes (adbd)".to_string(),
+                    (true, Some(s)) => format!("yes ({s})"),
+                }
+            );
+            for bot in mgr.bots_for(&d.serial, None) {
+                let channel = mgr.channel_for(&d.serial, bot);
+                let line = match mgr.store.installed(&bot.name, channel) {
+                    Err(e) => e,
+                    Ok(inst) => match inst.manifest.package.as_deref() {
+                        None => "skip: no Android package in manifest".into(),
+                        Some(pkg) => {
+                            let code = devices::version_code(mgr.adb.as_ref(), &d.serial, pkg);
+                            let allow = mgr
+                                .cfg
+                                .device(&d.serial)
+                                .is_some_and(|c| c.allow_untested_version);
+                            let gate =
+                                match devices::check_gates(&inst.manifest, &root, code, allow) {
+                                    Gate::Run {
+                                        allow_untested: false,
+                                    } => "ready".to_string(),
+                                    Gate::Run {
+                                        allow_untested: true,
+                                    } => "ready (untested game version)".to_string(),
+                                    Gate::Skip(r) => format!("skip: {r}"),
+                                };
+                            format!(
+                                "{} {} [{pkg}], game versionCode {}: {gate}",
+                                inst.version,
+                                channel.as_str(),
+                                code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())
+                            )
+                        }
+                    },
+                };
+                println!("    {}: {line}", bot.name);
+            }
+        }
+    }
+    if let Some(ios) = &mgr.ios {
+        match mgr.discover_ios() {
+            Ok(iphones) if iphones.is_empty() => println!("no iOS devices"),
+            Ok(iphones) => {
+                let targets = mgr.ios_targets(&iphones);
+                for d in &iphones {
+                    let managed = if targets.contains(&d.udid) {
+                        "managed"
+                    } else {
+                        "ignored"
+                    };
+                    let state = if d.paired { "paired" } else { "unpaired" };
+                    println!(
+                        "{}  ios/{state}  {}  {}",
+                        d.udid,
+                        d.describe(),
+                        if d.paired { managed } else { "-" }
+                    );
+                    if !d.paired {
+                        if let Some(e) = &d.error {
+                            println!("    error: {e}");
+                        }
+                        continue;
+                    }
+                    if let Some(v) = d.version() {
+                        if let Some(w) = ios::version_warning(v) {
+                            println!("    iOS version warning: {w}");
+                        }
+                    }
+                    if let Some(p) = ios.pauses.get(&d.udid) {
+                        println!("    PAUSED: {}", p.reason);
+                    }
+                    let apps = ios.apps(&d.udid).unwrap_or_default();
+                    for bot in mgr.bots_for(&d.udid, None) {
+                        let channel = mgr.channel_for(&d.udid, bot);
+                        let line = match mgr.store.installed(&bot.name, channel) {
+                            Err(e) => e,
+                            Ok(inst) => match &inst.manifest.ios {
+                                None => "skip: no ios section in manifest".into(),
+                                Some(ios_m) => {
+                                    let ver = apps
+                                        .iter()
+                                        .find(|a| a.bundle_id == ios_m.bundle_id)
+                                        .and_then(|a| a.bundle_version.as_deref());
+                                    let allow = mgr
+                                        .cfg
+                                        .device(&d.udid)
+                                        .is_some_and(|c| c.allow_untested_version);
+                                    let gate = match devices::check_ios_gates(
+                                        &inst.manifest,
+                                        ver,
+                                        allow,
+                                    ) {
+                                        Gate::Run {
+                                            allow_untested: false,
+                                        } => "ready".to_string(),
+                                        Gate::Run {
+                                            allow_untested: true,
+                                        } => "ready (untested game version)".to_string(),
+                                        Gate::Skip(r) => format!("skip: {r}"),
+                                    };
+                                    format!(
+                                        "{} {} [{}], game CFBundleVersion {}: {gate}",
+                                        inst.version,
+                                        channel.as_str(),
+                                        ios_m.bundle_id,
+                                        ver.unwrap_or("-")
+                                    )
+                                }
+                            },
+                        };
+                        println!("    {}: {line}", bot.name);
+                    }
+                }
+            }
+            Err(e) => eprintln!("iOS discovery failed: {e}"),
         }
     }
     Ok(true)

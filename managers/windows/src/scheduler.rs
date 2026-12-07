@@ -4,7 +4,7 @@
 use crate::collect::RunRecord;
 use crate::config::{Schedule, Window};
 use crate::log;
-use crate::manager::{Manager, Prepared};
+use crate::manager::{DeviceKind, Manager, Prepared, Target};
 use chrono::{Duration as ChronoDuration, NaiveDateTime};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,6 +112,62 @@ pub enum PassResult {
     },
 }
 
+/// Discovers Android (`adb`) and iOS (`go-ios`) targets together. When iOS is enabled and
+/// `adb` is missing or fails, iOS devices are still returned (and vice versa).
+fn discover_targets(mgr: &Manager) -> Result<(Vec<Target>, HashMap<String, String>), String> {
+    let mut targets = Vec::new();
+    let mut states = HashMap::new();
+    let mut adb_err = None;
+    match mgr.discover() {
+        Ok(found) => {
+            for d in &found {
+                states.insert(d.serial.clone(), d.state.clone());
+            }
+            for s in mgr.targets(&found) {
+                targets.push(Target {
+                    serial: s,
+                    kind: DeviceKind::Android,
+                });
+            }
+        }
+        Err(e) => {
+            if mgr.ios.is_some() {
+                log!("devices", "adb discovery failed (continuing with iOS): {e}");
+                adb_err = Some(e);
+            } else {
+                return Err(e);
+            }
+        }
+    }
+    if mgr.ios.is_some() {
+        match mgr.discover_ios() {
+            Ok(found) => {
+                for d in &found {
+                    let st = if d.paired {
+                        "paired".to_string()
+                    } else {
+                        d.error.clone().unwrap_or_else(|| "unpaired".into())
+                    };
+                    states.insert(d.udid.clone(), st);
+                }
+                for u in mgr.ios_targets(&found) {
+                    targets.push(Target {
+                        serial: u,
+                        kind: DeviceKind::Ios,
+                    });
+                }
+            }
+            Err(e) => {
+                if let Some(ae) = adb_err {
+                    return Err(format!("adb: {ae}; ios: {e}"));
+                }
+                log!("devices", "iOS discovery failed: {e}");
+            }
+        }
+    }
+    Ok((targets, states))
+}
+
 /// One pass now: every eligible device runs its eligible bots in turn, devices in parallel.
 pub fn run_once(
     mgr: &Manager,
@@ -119,27 +175,28 @@ pub fn run_once(
     device: Option<&str>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Vec<PassResult>, String> {
-    let found = mgr.discover()?;
-    let mut targets = mgr.targets(&found);
+    let (mut targets, states) = discover_targets(mgr)?;
     if let Some(d) = device {
-        if !targets.iter().any(|t| t == d) {
-            let state = found
-                .iter()
-                .find(|e| e.serial == d)
-                .map(|e| e.state.clone())
+        if !targets.iter().any(|t| t.serial == d) {
+            let state = states
+                .get(d)
+                .cloned()
                 .unwrap_or_else(|| "not connected".into());
             return Err(format!("device {d} is not available ({state})"));
         }
-        targets.retain(|t| t == d);
+        targets.retain(|t| t.serial == d);
     }
     if targets.is_empty() {
         return Err("no online devices to run on".into());
     }
-    let groups = targets.into_iter().map(|t| (t, vec![()])).collect();
-    let nested = run_parallel(groups, mgr.cfg.max_parallel_devices, |serial, ()| {
+    let groups = targets
+        .into_iter()
+        .map(|t| (t.serial.clone(), vec![t]))
+        .collect();
+    let nested = run_parallel(groups, mgr.cfg.max_parallel_devices, |serial, target| {
         let bots = mgr.bots_for(serial, bot);
         let mut out = Vec::new();
-        for p in mgr.prepare(serial, &bots) {
+        for p in mgr.prepare_target(&target, &bots) {
             if cancel.load(Ordering::SeqCst) {
                 break;
             }
@@ -181,7 +238,8 @@ pub fn daemon(mgr: &Manager, stop: &Arc<AtomicBool>, tick: Duration) {
     let poll = Duration::from_secs(mgr.cfg.poll_interval_secs);
     let mut next_poll = Instant::now();
     let mut next_discover = Instant::now();
-    let mut targets: Vec<String> = Vec::new();
+    let mut targets: Vec<Target> = Vec::new();
+    let mut prev_ios: HashSet<String> = HashSet::new();
     let mut busy: HashSet<String> = HashSet::new();
     let mut pairs: HashMap<(String, String), PairState> = HashMap::new();
     let (done_tx, done_rx) = mpsc::channel::<(String, String)>();
@@ -218,13 +276,31 @@ pub fn daemon(mgr: &Manager, stop: &Arc<AtomicBool>, tick: Duration) {
                 });
             }
             if Instant::now() >= next_discover {
-                match mgr.discover() {
-                    Ok(found) => targets = mgr.targets(&found),
+                match discover_targets(mgr) {
+                    Ok((found, _)) => {
+                        let cur_ios: HashSet<String> = found
+                            .iter()
+                            .filter(|t| t.kind == DeviceKind::Ios)
+                            .map(|t| t.serial.clone())
+                            .collect();
+                        if let Some(ios) = &mgr.ios {
+                            for gone in prev_ios.difference(&cur_ios) {
+                                log!(
+                                    "ios",
+                                    "{gone}: disconnected; stopping tunnel and WDA runner"
+                                );
+                                ios.stop_device(gone);
+                            }
+                        }
+                        prev_ios = cur_ios;
+                        targets = found;
+                    }
                     Err(e) => log!("daemon", "device discovery failed: {e}"),
                 }
                 next_discover = Instant::now() + DISCOVER_EVERY;
             }
-            for serial in &targets {
+            for target in &targets {
+                let serial = &target.serial;
                 if busy.contains(serial) || busy.len() >= mgr.cfg.max_parallel_devices {
                     continue;
                 }
@@ -244,7 +320,7 @@ pub fn daemon(mgr: &Manager, stop: &Arc<AtomicBool>, tick: Duration) {
                     ) {
                         continue;
                     }
-                    let run = match mgr.prepare(serial, &[bot]).pop() {
+                    let run = match mgr.prepare_target(target, &[bot]).pop() {
                         Some(Prepared::Run(run)) => run,
                         Some(Prepared::Skip { reason, .. }) => {
                             log!("daemon", "skip {} on {serial}: {reason}", bot.name);
@@ -279,6 +355,9 @@ pub fn daemon(mgr: &Manager, stop: &Arc<AtomicBool>, tick: Duration) {
         );
         cancel.store(true, Ordering::SeqCst);
     });
+    if let Some(ios) = &mgr.ios {
+        ios.stop_all();
+    }
     log!("daemon", "stopped");
 }
 

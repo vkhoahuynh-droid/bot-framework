@@ -1,7 +1,8 @@
 //! Run protocol shared by every bot and the bot managers (`protocols/bot-contract.md`).
 //!
 //! - [`RunArgs`]: the standard CLI (`--device`, `--platform`, `--input-mode`,
-//!   `--artifacts`, `--max-levels`, `--target-level`, `--report`, `--shell`/`--su`/`--rish`...).
+//!   `--artifacts`, `--max-levels`, `--target-level`, `--report`, `--shell`/`--su`/`--rish`,
+//!   and `--wda-url`/`--ios-tool` for `windows-ios`, see [`RunArgs::open_ios_device`]).
 //! - [`Event`] + [`EventSink`]: one JSON object per line on stdout. Human logs stay on
 //!   stderr (`eprintln!`); nothing else may write to stdout.
 //! - [`RunExit`]: the fixed exit codes.
@@ -37,6 +38,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -207,15 +209,373 @@ impl JsonValue {
 }
 
 // ---------------------------------------------------------------------------------------
+// Minimal JSON reader (zero dependencies): WDA responses, `ios apps` output.
+
+/// Nesting limit for [`JsonValue::parse`], so hostile input cannot exhaust the stack.
+const MAX_JSON_DEPTH: usize = 128;
+
+impl JsonValue {
+    /// Parses one JSON document. Whole non-negative numbers become `UInt`, negative ones
+    /// `Int`, everything else (fractions, exponents, out of range) `Float`.
+    pub fn parse(text: &str) -> Result<JsonValue, String> {
+        let mut p = JsonParser {
+            s: text.as_bytes(),
+            i: 0,
+            depth: 0,
+        };
+        p.ws();
+        let v = p.value()?;
+        p.ws();
+        if p.i != p.s.len() {
+            return Err(p.err("trailing characters"));
+        }
+        Ok(v)
+    }
+
+    /// Field `key` of an object (first match); `None` for other types.
+    pub fn get(&self, key: &str) -> Option<&JsonValue> {
+        match self {
+            Self::Object(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// Any number as `f64`.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Int(n) => Some(*n as f64),
+            Self::UInt(n) => Some(*n as f64),
+            Self::Float(f) => Some(*f),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            Self::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    s: &'a [u8],
+    i: usize,
+    depth: usize,
+}
+
+impl JsonParser<'_> {
+    fn err(&self, what: &str) -> String {
+        format!("invalid JSON at byte {}: {what}", self.i)
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.i).copied()
+    }
+
+    fn ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.i += 1;
+        }
+    }
+
+    fn eat(&mut self, lit: &[u8]) -> bool {
+        let hit = self.s[self.i..].starts_with(lit);
+        if hit {
+            self.i += lit.len();
+        }
+        hit
+    }
+
+    fn expect(&mut self, b: u8, what: &str) -> Result<(), String> {
+        if self.peek() == Some(b) {
+            self.i += 1;
+            Ok(())
+        } else {
+            Err(self.err(what))
+        }
+    }
+
+    fn value(&mut self) -> Result<JsonValue, String> {
+        match self.peek() {
+            None => Err(self.err("unexpected end of input")),
+            Some(b'{') => self.nested(Self::object),
+            Some(b'[') => self.nested(Self::array),
+            Some(b'"') => self.string().map(JsonValue::Str),
+            Some(b't') if self.eat(b"true") => Ok(JsonValue::Bool(true)),
+            Some(b'f') if self.eat(b"false") => Ok(JsonValue::Bool(false)),
+            Some(b'n') if self.eat(b"null") => Ok(JsonValue::Null),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(_) => Err(self.err("unexpected character")),
+        }
+    }
+
+    fn nested(
+        &mut self,
+        f: fn(&mut Self) -> Result<JsonValue, String>,
+    ) -> Result<JsonValue, String> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(self.err("nesting too deep"));
+        }
+        let v = f(self);
+        self.depth -= 1;
+        v
+    }
+
+    fn object(&mut self) -> Result<JsonValue, String> {
+        self.i += 1;
+        let mut fields = Vec::new();
+        self.ws();
+        if self.peek() == Some(b'}') {
+            self.i += 1;
+            return Ok(JsonValue::Object(fields));
+        }
+        loop {
+            self.ws();
+            if self.peek() != Some(b'"') {
+                return Err(self.err("expected an object key"));
+            }
+            let key = self.string()?;
+            self.ws();
+            self.expect(b':', "expected ':'")?;
+            self.ws();
+            let value = self.value()?;
+            fields.push((key, value));
+            self.ws();
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    return Ok(JsonValue::Object(fields));
+                }
+                _ => return Err(self.err("expected ',' or '}'")),
+            }
+        }
+    }
+
+    fn array(&mut self) -> Result<JsonValue, String> {
+        self.i += 1;
+        let mut items = Vec::new();
+        self.ws();
+        if self.peek() == Some(b']') {
+            self.i += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            self.ws();
+            items.push(self.value()?);
+            self.ws();
+            match self.peek() {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => return Err(self.err("expected ',' or ']'")),
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, String> {
+        let code = self
+            .s
+            .get(self.i..self.i + 4)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .ok_or_else(|| self.err("invalid \\u escape"))?;
+        self.i += 4;
+        Ok(code)
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        self.i += 1;
+        let mut out = String::new();
+        loop {
+            let start = self.i;
+            while self
+                .peek()
+                .is_some_and(|b| b != b'"' && b != b'\\' && b >= 0x20)
+            {
+                self.i += 1;
+            }
+            // The input is a &str and the run stops only at ASCII bytes, so it is UTF-8.
+            out.push_str(&String::from_utf8_lossy(&self.s[start..self.i]));
+            match self.peek() {
+                None => return Err(self.err("unterminated string")),
+                Some(b'"') => {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                Some(b'\\') => {
+                    self.i += 1;
+                    let Some(esc) = self.peek() else {
+                        return Err(self.err("unterminated escape"));
+                    };
+                    self.i += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hi = self.hex4()?;
+                            let code = if (0xD800..0xDC00).contains(&hi) {
+                                if !self.eat(b"\\u") {
+                                    return Err(self.err("unpaired surrogate"));
+                                }
+                                let lo = self.hex4()?;
+                                if !(0xDC00..0xE000).contains(&lo) {
+                                    return Err(self.err("unpaired surrogate"));
+                                }
+                                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                            } else {
+                                hi
+                            };
+                            let c = char::from_u32(code)
+                                .ok_or_else(|| self.err("unpaired surrogate"))?;
+                            out.push(c);
+                        }
+                        _ => return Err(self.err("invalid escape")),
+                    }
+                }
+                Some(_) => return Err(self.err("control character in string")),
+            }
+        }
+    }
+
+    fn digits(&mut self) -> usize {
+        let start = self.i;
+        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+            self.i += 1;
+        }
+        self.i - start
+    }
+
+    fn number(&mut self) -> Result<JsonValue, String> {
+        let start = self.i;
+        let negative = self.peek() == Some(b'-');
+        if negative {
+            self.i += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.i += 1,
+            Some(b'1'..=b'9') => {
+                self.digits();
+            }
+            _ => return Err(self.err("invalid number")),
+        }
+        let mut whole = true;
+        if self.peek() == Some(b'.') {
+            self.i += 1;
+            whole = false;
+            if self.digits() == 0 {
+                return Err(self.err("invalid number"));
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.i += 1;
+            whole = false;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            if self.digits() == 0 {
+                return Err(self.err("invalid number"));
+            }
+        }
+        let text = String::from_utf8_lossy(&self.s[start..self.i]);
+        if whole {
+            if negative {
+                if let Ok(n) = text.parse::<i64>() {
+                    return Ok(JsonValue::Int(n));
+                }
+            } else if let Ok(n) = text.parse::<u64>() {
+                return Ok(JsonValue::UInt(n));
+            }
+        }
+        text.parse::<f64>()
+            .map(JsonValue::Float)
+            .map_err(|_| self.err("invalid number"))
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Installed game version.
+
+/// Installed game version in `started` and `report.json`: the Android `versionCode`
+/// (written as a JSON integer) or the iOS `CFBundleVersion` (a JSON string, compared as
+/// an exact string, never as a number).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum VersionCode {
+    Int(u64),
+    Str(String),
+}
+
+impl From<u64> for VersionCode {
+    fn from(n: u64) -> Self {
+        Self::Int(n)
+    }
+}
+impl From<String> for VersionCode {
+    fn from(s: String) -> Self {
+        Self::Str(s)
+    }
+}
+impl From<&str> for VersionCode {
+    fn from(s: &str) -> Self {
+        Self::Str(s.to_string())
+    }
+}
+impl From<VersionCode> for JsonValue {
+    fn from(v: VersionCode) -> Self {
+        match v {
+            VersionCode::Int(n) => Self::UInt(n),
+            VersionCode::Str(s) => Self::Str(s),
+        }
+    }
+}
+
+impl fmt::Display for VersionCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Int(n) => write!(f, "{n}"),
+            Self::Str(s) => f.write_str(s),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // Platforms and manifest enums.
 
-/// Manifest platform ids. iOS is unsupported.
+/// Manifest platform ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Platform {
     /// Bot runs on a Windows PC and drives the phone over adb.
     WindowsAdb,
     /// Bot runs on the phone itself (sh, su or Shizuku shell).
     AndroidLocal,
+    /// Bot runs on a Windows PC and drives a stock iPhone through WebDriverAgent
+    /// ([`crate::ios::IosWdaDevice`]; no shell, no root).
+    WindowsIos,
 }
 
 impl Platform {
@@ -223,7 +583,13 @@ impl Platform {
         match self {
             Self::WindowsAdb => "windows-adb",
             Self::AndroidLocal => "android-local",
+            Self::WindowsIos => "windows-ios",
         }
+    }
+
+    /// True for the shell-based Android platforms ([`DeviceTransport`]).
+    pub fn is_android(self) -> bool {
+        matches!(self, Self::WindowsAdb | Self::AndroidLocal)
     }
 
     /// `android-local` for Android builds, `windows-adb` otherwise.
@@ -242,9 +608,10 @@ impl FromStr for Platform {
         match s.trim() {
             "windows-adb" => Ok(Self::WindowsAdb),
             "android-local" => Ok(Self::AndroidLocal),
-            "ios" => Err("platform ios is unsupported".to_string()),
+            "windows-ios" => Ok(Self::WindowsIos),
+            "ios" => Err("platform ios is unsupported (use windows-ios)".to_string()),
             other => Err(format!(
-                "invalid platform {other:?} (expected windows-adb or android-local)"
+                "invalid platform {other:?} (expected windows-adb, android-local or windows-ios)"
             )),
         }
     }
@@ -418,8 +785,15 @@ impl std::error::Error for ArgError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunArgs {
     pub platform: Platform,
-    /// adb serial on `windows-adb` (required); `local` on `android-local`.
+    /// adb serial on `windows-adb` (required); `local` on `android-local`; the iPhone UDID
+    /// on `windows-ios` (required).
     pub device: String,
+    /// WebDriverAgent base URL the manager forwarded (`windows-ios`, required), e.g.
+    /// `http://127.0.0.1:8100`.
+    pub wda_url: Option<String>,
+    /// Pinned go-ios `ios` executable (`windows-ios`, optional): used for the installed
+    /// app version (`ios apps --udid=<udid>`).
+    pub ios_tool: Option<PathBuf>,
     /// adb executable (`windows-adb`).
     pub adb: String,
     /// How `android-local` reaches a shell.
@@ -470,6 +844,8 @@ impl RunArgs {
         let args: Vec<String> = args.into_iter().map(|a| a.as_ref().to_string()).collect();
         let mut platform = None;
         let mut device = None;
+        let mut wda_url = None;
+        let mut ios_tool = None;
         let mut adb = None;
         let mut shell = None;
         let mut su = None;
@@ -502,6 +878,8 @@ impl RunArgs {
             const VALUED: &[&str] = &[
                 "platform",
                 "device",
+                "wda-url",
+                "ios-tool",
                 "adb",
                 "shell",
                 "su",
@@ -545,6 +923,8 @@ impl RunArgs {
             match name {
                 "platform" => platform = Some(value.parse::<Platform>().map_err(ArgError)?),
                 "device" => device = Some(value),
+                "wda-url" => wda_url = Some(value.trim().to_string()),
+                "ios-tool" => ios_tool = Some(PathBuf::from(value)),
                 "adb" => adb = Some(value),
                 "shell" => shell = Some(value.parse::<ShellKind>().map_err(ArgError)?),
                 "su" => su = Some(value),
@@ -580,19 +960,49 @@ impl RunArgs {
                     "--device <adb serial> is required for windows-adb".to_string(),
                 ))
             }
+            (Platform::WindowsIos, None) => {
+                return Err(ArgError(
+                    "--device <udid> is required for windows-ios".to_string(),
+                ))
+            }
             (_, Some(d)) => d,
             (Platform::AndroidLocal, None) => "local".to_string(),
         };
+        let input_mode = input_mode.unwrap_or_default();
+        let input_mode = match (platform, input_mode) {
+            (Platform::WindowsIos, InputMode::Auto | InputMode::Wda) => InputMode::Wda,
+            (Platform::WindowsIos, other) => {
+                return Err(ArgError(format!(
+                    "input mode {} is not available on windows-ios (use wda or auto)",
+                    other.as_str()
+                )))
+            }
+            (_, InputMode::Wda) => {
+                return Err(ArgError(format!(
+                    "input mode wda requires --platform windows-ios (got {})",
+                    platform.as_str()
+                )))
+            }
+            (_, mode) => mode,
+        };
+        if platform == Platform::WindowsIos {
+            let url = wda_url.as_deref().ok_or_else(|| {
+                ArgError("--wda-url <http://host:port> is required for windows-ios".to_string())
+            })?;
+            crate::ios::WdaUrl::parse(url).map_err(|e| ArgError(format!("--wda-url: {e}")))?;
+        }
         let artifacts = artifacts.unwrap_or_else(|| PathBuf::from("artifacts"));
         let report = report.unwrap_or_else(|| artifacts.join("report.json"));
         Ok(Invocation::Run(Box::new(Self {
             platform,
             device,
+            wda_url,
+            ios_tool,
             adb: adb.unwrap_or_else(|| "adb".to_string()),
             shell: shell.unwrap_or_default(),
             su,
             rish: rish.unwrap_or_else(|| "rish".to_string()),
-            input_mode: input_mode.unwrap_or_default(),
+            input_mode,
             injector_jar,
             artifacts,
             max_levels: max_levels.filter(|&n| n > 0),
@@ -627,13 +1037,15 @@ impl RunArgs {
     pub fn usage(bot: &str) -> String {
         format!(
             "usage: {bot} [options]\n\
-             \x20 --platform windows-adb|android-local  (default: by build target)\n\
-             \x20 --device <serial>        adb serial (required for windows-adb)\n\
+             \x20 --platform windows-adb|android-local|windows-ios  (default: by build target)\n\
+             \x20 --device <serial|udid>   adb serial / iPhone UDID (required for windows-adb, windows-ios)\n\
+             \x20 --wda-url <url>          WebDriverAgent URL, e.g. http://127.0.0.1:8100 (required for windows-ios)\n\
+             \x20 --ios-tool <path>        go-ios executable for the installed app version (windows-ios)\n\
              \x20 --adb <path>             adb executable (default adb)\n\
              \x20 --shell direct|su|shizuku  android-local shell (default direct)\n\
              \x20 --su <path>              su binary to prefer (e.g. /system/xbin/mu_bak)\n\
              \x20 --rish <path>            Shizuku rish wrapper (default rish)\n\
-             \x20 --input-mode auto|inject|root-evdev|adb  (default auto)\n\
+             \x20 --input-mode auto|inject|root-evdev|adb|wda  (default auto; windows-ios: wda)\n\
              \x20 --injector-jar <path>    bot-inject.jar for inject mode\n\
              \x20 --artifacts <dir>        evidence directory (default artifacts)\n\
              \x20 --max-levels <n>         stop after n levels (0 or absent: no limit)\n\
@@ -666,7 +1078,9 @@ impl RunArgs {
         }
     }
 
-    /// The transport selected by `--platform` (and `--adb`/`--device` or `--shell`).
+    /// The shell transport selected by `--platform` (and `--adb`/`--device` or `--shell`).
+    /// Android platforms only: on `windows-ios` every command of the returned transport
+    /// fails with [`TransportError::Unsupported`]; use [`Self::open_ios_device`] there.
     pub fn transport(&self) -> Box<dyn DeviceTransport> {
         match self.platform {
             Platform::WindowsAdb => {
@@ -679,7 +1093,38 @@ impl RunArgs {
                 t.preferred_su = self.su.clone();
                 Box::new(t)
             }
+            Platform::WindowsIos => Box::new(NoShellTransport {
+                label: self.transport_label(),
+            }),
         }
+    }
+
+    /// The `transport` label for `started` (`adb:<serial>`, `local:su`, `wda:<udid>`...).
+    pub fn transport_label(&self) -> String {
+        match self.platform {
+            Platform::WindowsIos => format!("wda:{}", self.device),
+            _ => self.transport().describe(),
+        }
+    }
+
+    /// The WebDriverAgent client for `windows-ios` (`--wda-url`, `--device`, `--ios-tool`).
+    /// No network I/O happens here; call [`crate::ios::IosWdaDevice::status`] next.
+    pub fn open_ios_device(&self) -> Result<crate::ios::IosWdaDevice, ArgError> {
+        if self.platform != Platform::WindowsIos {
+            return Err(ArgError(format!(
+                "open_ios_device needs --platform windows-ios (got {})",
+                self.platform.as_str()
+            )));
+        }
+        let url = self.wda_url.as_deref().ok_or_else(|| {
+            ArgError("--wda-url <http://host:port> is required for windows-ios".to_string())
+        })?;
+        let device = crate::ios::IosWdaDevice::new(url, &self.device)
+            .map_err(|e| ArgError(format!("--wda-url: {e}")))?;
+        Ok(match &self.ios_tool {
+            Some(tool) => device.with_ios_tool(tool),
+            None => device,
+        })
     }
 
     /// Input driver over [`Self::transport`], with `--injector-jar` applied. Call
@@ -690,6 +1135,42 @@ impl RunArgs {
             Some(jar) => device.with_injector_jar(jar),
             None => device,
         }
+    }
+}
+
+/// What [`RunArgs::transport`] returns on `windows-ios`: iOS has no shell, so every
+/// primitive fails with [`TransportError::Unsupported`] instead of panicking.
+struct NoShellTransport {
+    label: String,
+}
+
+impl NoShellTransport {
+    fn unsupported(&self, what: &str) -> TransportError {
+        TransportError::Unsupported(format!(
+            "{what} on {} (windows-ios has no shell; use RunArgs::open_ios_device)",
+            self.label
+        ))
+    }
+}
+
+impl DeviceTransport for NoShellTransport {
+    fn platform(&self) -> Platform {
+        Platform::WindowsIos
+    }
+    fn describe(&self) -> String {
+        self.label.clone()
+    }
+    fn shell(&self, _cmd: &str) -> Result<String, TransportError> {
+        Err(self.unsupported("shell"))
+    }
+    fn exec_out(&self, _cmd: &str) -> Result<Vec<u8>, TransportError> {
+        Err(self.unsupported("exec-out"))
+    }
+    fn spawn_shell(&self, _cmd: &str) -> Result<Child, TransportError> {
+        Err(self.unsupported("spawn shell"))
+    }
+    fn push(&self, _local: &Path, _remote: &str) -> Result<(), TransportError> {
+        Err(self.unsupported("push"))
     }
 }
 
@@ -706,10 +1187,13 @@ pub enum Event<'a> {
         version: &'a str,
         platform: Platform,
         device: &'a str,
-        /// Transport label (`adb:<serial>`, `local:su`...).
+        /// Transport label (`adb:<serial>`, `local:su`, `wda:<udid>`...).
         transport: &'a str,
+        /// Android package name, or the iOS bundle id on `windows-ios`.
         package: &'a str,
-        version_code: Option<u64>,
+        /// Android `versionCode` ([`VersionCode::Int`]) or iOS `CFBundleVersion`
+        /// ([`VersionCode::Str`]); `None` when unknown.
+        version_code: Option<VersionCode>,
         /// Active input mode (never `auto`).
         input_mode: InputMode,
         root: bool,
@@ -782,7 +1266,7 @@ impl Event<'_> {
                 device,
                 transport,
                 package,
-                version_code,
+                ref version_code,
                 input_mode,
                 root,
                 max_levels,
@@ -794,7 +1278,7 @@ impl Event<'_> {
                 add("device", device.into());
                 add("transport", transport.into());
                 add("package", package.into());
-                add("version_code", version_code.into());
+                add("version_code", version_code.clone().into());
                 add("input_mode", input_mode.as_str().into());
                 add("root", root.into());
                 add("max_levels", max_levels.into());
@@ -928,7 +1412,7 @@ pub struct RunReport {
     /// Set by started; None when the run failed before the device was reachable.
     pub transport: Option<String>,
     pub package: Option<String>,
-    pub version_code: Option<u64>,
+    pub version_code: Option<VersionCode>,
     pub input_mode: Option<InputMode>,
     pub root: bool,
     pub started_ts: u64,
@@ -983,14 +1467,14 @@ impl RunReport {
             Event::Started {
                 transport,
                 package,
-                version_code,
+                ref version_code,
                 input_mode,
                 root,
                 ..
             } => {
                 self.transport = Some(transport.to_string());
                 self.package = Some(package.to_string());
-                self.version_code = version_code;
+                self.version_code = version_code.clone();
                 self.input_mode = Some(input_mode);
                 self.root = root;
             }
@@ -1053,7 +1537,7 @@ impl RunReport {
             ("device", self.device.as_str().into()),
             ("transport", self.transport.as_deref().into()),
             ("package", self.package.as_deref().into()),
-            ("version_code", self.version_code.into()),
+            ("version_code", self.version_code.clone().into()),
             ("input_mode", self.input_mode.map(InputMode::as_str).into()),
             ("root", self.root.into()),
             ("started_ts", self.started_ts.into()),
@@ -1182,7 +1666,7 @@ mod tests {
                 device: "127.0.0.1:16384",
                 transport: "adb:127.0.0.1:16384",
                 package: "com.example.game",
-                version_code: Some(300_871),
+                version_code: Some(300_871u64.into()),
                 input_mode: InputMode::Inject,
                 root: true,
                 max_levels: Some(25),
@@ -1445,7 +1929,7 @@ mod tests {
                 device: "emulator-5554",
                 transport: "adb:emulator-5554",
                 package: "com.example.game",
-                version_code: Some(300_871),
+                version_code: Some(300_871u64.into()),
                 input_mode: InputMode::RootEvdev,
                 root: true,
                 max_levels: Some(3),
@@ -1573,9 +2057,14 @@ mod tests {
 
     #[test]
     fn platform_and_root_enums_round_trip() {
-        for p in [Platform::WindowsAdb, Platform::AndroidLocal] {
+        for p in [
+            Platform::WindowsAdb,
+            Platform::AndroidLocal,
+            Platform::WindowsIos,
+        ] {
             assert_eq!(p.as_str().parse::<Platform>(), Ok(p));
         }
+        assert!(Platform::WindowsAdb.is_android() && !Platform::WindowsIos.is_android());
         for r in [
             RootRequirement::Optional,
             RootRequirement::Required,
@@ -1594,5 +2083,219 @@ mod tests {
                 Platform::WindowsAdb
             }
         );
+    }
+
+    #[test]
+    fn parses_windows_ios_cli() {
+        let a = run(&[
+            "--platform",
+            "windows-ios",
+            "--device",
+            "00008110-000A1B2C3D4E5F60",
+            "--wda-url",
+            "http://127.0.0.1:8100",
+            "--ios-tool=C:\\tools\\go-ios\\ios.exe",
+            "--max-levels",
+            "2",
+        ]);
+        assert_eq!(a.platform, Platform::WindowsIos);
+        assert_eq!(a.device, "00008110-000A1B2C3D4E5F60");
+        assert_eq!(a.wda_url.as_deref(), Some("http://127.0.0.1:8100"));
+        assert_eq!(
+            a.ios_tool,
+            Some(PathBuf::from("C:\\tools\\go-ios\\ios.exe"))
+        );
+        // auto resolves to wda on windows-ios.
+        assert_eq!(a.input_mode, InputMode::Wda);
+        assert!(
+            a.extra.is_empty(),
+            "--wda-url/--ios-tool are standard flags"
+        );
+        assert_eq!(a.transport_label(), "wda:00008110-000A1B2C3D4E5F60");
+        // The shell transport is unusable on iOS but never panics.
+        let t = a.transport();
+        assert_eq!(t.platform(), Platform::WindowsIos);
+        assert!(matches!(t.shell("id"), Err(TransportError::Unsupported(_))));
+        let dev = a.open_ios_device();
+        assert!(dev.is_ok(), "{dev:?}");
+
+        let explicit = run(&[
+            "--platform=windows-ios",
+            "--device=U",
+            "--wda-url=http://localhost:8100/",
+            "--input-mode=wda",
+        ]);
+        assert_eq!(explicit.input_mode, InputMode::Wda);
+        assert_eq!(explicit.ios_tool, None);
+
+        let android = run(&["--device", "x", "--platform", "windows-adb"]);
+        assert_eq!(android.transport_label(), "adb:x");
+        assert!(android.open_ios_device().is_err());
+        assert!(RunArgs::usage("b").contains("--wda-url <url>"));
+        assert!(RunArgs::usage("b").contains("--ios-tool <path>"));
+    }
+
+    #[test]
+    fn rejects_bad_windows_ios_cli() {
+        let err = |args: &[&str]| match RunArgs::parse_from(args) {
+            Err(ArgError(m)) => m,
+            other => panic!("expected error, got {other:?}"),
+        };
+        let url = "http://127.0.0.1:8100";
+        assert!(err(&["--platform", "windows-ios", "--wda-url", url]).contains("--device <udid>"));
+        assert!(err(&["--platform", "windows-ios", "--device", "U"]).contains("--wda-url"));
+        assert!(err(&[
+            "--platform",
+            "windows-ios",
+            "--device",
+            "U",
+            "--wda-url",
+            "https://127.0.0.1:8100"
+        ])
+        .contains("http://"));
+        assert!(err(&[
+            "--platform",
+            "windows-ios",
+            "--device",
+            "U",
+            "--wda-url",
+            "127.0.0.1:8100"
+        ])
+        .contains("http://"));
+        for mode in ["inject", "root-evdev", "adb"] {
+            let m = err(&[
+                "--platform",
+                "windows-ios",
+                "--device",
+                "U",
+                "--wda-url",
+                url,
+                "--input-mode",
+                mode,
+            ]);
+            assert!(m.contains("not available on windows-ios"), "{m}");
+        }
+        for platform in ["windows-adb", "android-local"] {
+            let m = err(&[
+                "--platform",
+                platform,
+                "--device",
+                "x",
+                "--input-mode",
+                "wda",
+            ]);
+            assert!(m.contains("requires --platform windows-ios"), "{m}");
+        }
+        assert!(err(&["--platform", "ios", "--device", "x"]).contains("windows-ios"));
+    }
+
+    #[test]
+    fn version_code_is_int_string_or_null() {
+        let started = |v: Option<VersionCode>| Event::Started {
+            bot: "b",
+            version: "1",
+            platform: Platform::WindowsIos,
+            device: "U",
+            transport: "wda:U",
+            package: "com.example.fillwords",
+            version_code: v,
+            input_mode: InputMode::Wda,
+            root: false,
+            max_levels: None,
+        };
+        let line = |v| started(v).to_json(0, 0).to_compact();
+        assert!(line(Some("412".into())).contains("\"version_code\":\"412\""));
+        assert!(line(Some(String::from("1.2.3").into())).contains("\"version_code\":\"1.2.3\""));
+        assert!(line(Some(300_871u64.into())).contains("\"version_code\":300871"));
+        assert!(line(None).contains("\"version_code\":null"));
+        assert!(line(None)
+            .contains("\"platform\":\"windows-ios\",\"device\":\"U\",\"transport\":\"wda:U\""));
+        assert!(line(None).contains("\"input_mode\":\"wda\",\"root\":false"));
+        assert_eq!(VersionCode::from("412").to_string(), "412");
+        assert_eq!(VersionCode::from(7u64).to_string(), "7");
+
+        let args = run(&[
+            "--platform",
+            "windows-ios",
+            "--device",
+            "U",
+            "--wda-url",
+            "http://127.0.0.1:8100",
+        ]);
+        let mut report = RunReport::new("b", "1", &args, 0);
+        report.observe(&started(Some("412".into())));
+        assert_eq!(report.version_code, Some(VersionCode::Str("412".into())));
+        assert!(report.to_json().to_compact().contains(
+            "\"platform\":\"windows-ios\",\"device\":\"U\",\"transport\":\"wda:U\",\"package\":\"com.example.fillwords\",\"version_code\":\"412\",\"input_mode\":\"wda\",\"root\":false"
+        ));
+    }
+
+    #[test]
+    fn parses_json_values() {
+        let v = JsonValue::parse(
+            " {\"value\":{\"ready\":true,\"n\":-3,\"u\":18446744073709551615,\"f\":2.5e-1,\
+             \"s\":\"a\\\"b\\\\c\\/d\\n\\u00e9\\ud83d\\ude00\",\"arr\":[1,null,false,[]],\"o\":{}},\
+             \"sessionId\":\"S\"} ",
+        );
+        let v = match v {
+            Ok(v) => v,
+            Err(e) => panic!("{e}"),
+        };
+        let value = v.get("value");
+        assert_eq!(
+            value
+                .and_then(|x| x.get("ready"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(value.and_then(|x| x.get("n")), Some(&JsonValue::Int(-3)));
+        assert_eq!(
+            value.and_then(|x| x.get("u")),
+            Some(&JsonValue::UInt(u64::MAX))
+        );
+        assert_eq!(
+            value.and_then(|x| x.get("f")).and_then(JsonValue::as_f64),
+            Some(0.25)
+        );
+        assert_eq!(
+            value.and_then(|x| x.get("s")).and_then(JsonValue::as_str),
+            Some("a\"b\\c/d\né😀")
+        );
+        assert_eq!(
+            value
+                .and_then(|x| x.get("arr"))
+                .and_then(JsonValue::as_array)
+                .map(<[_]>::len),
+            Some(4)
+        );
+        assert_eq!(v.get("sessionId").and_then(JsonValue::as_str), Some("S"));
+        assert_eq!(v.get("missing"), None);
+        // Round trip through the writer.
+        let text = v.to_compact();
+        assert_eq!(JsonValue::parse(&text), Ok(v));
+
+        for bad in [
+            "",
+            "{",
+            "[1,]",
+            "{\"a\" 1}",
+            "01",
+            "1.",
+            "-",
+            "tru",
+            "\"\\x\"",
+            "\"\u{1}\"",
+            "\"\\ud800\"",
+            "\"abc",
+            "{} x",
+            "[1 2]",
+            "{1:2}",
+        ] {
+            assert!(JsonValue::parse(bad).is_err(), "accepted {bad:?}");
+        }
+        let deep = "[".repeat(MAX_JSON_DEPTH + 1) + &"]".repeat(MAX_JSON_DEPTH + 1);
+        assert!(JsonValue::parse(&deep).is_err());
+        let ok_deep = "[".repeat(MAX_JSON_DEPTH) + &"]".repeat(MAX_JSON_DEPTH);
+        assert!(JsonValue::parse(&ok_deep).is_ok());
     }
 }

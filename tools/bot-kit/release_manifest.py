@@ -19,7 +19,11 @@ import sys
 
 SCHEMA = 1
 PROTOCOL = 1
-PLATFORMS = {'windows-adb', 'android-local'}
+PLATFORMS = {'windows-adb', 'android-local', 'windows-ios'}
+# Platforms that reach the game through Android, so the manifest needs `package` and `versionCodes`.
+ANDROID_PLATFORMS = {'windows-adb', 'android-local'}
+# Platforms that reach the game through iOS, so the manifest needs the `ios` object.
+IOS_PLATFORMS = {'windows-ios'}
 ROOT_VALUES = {'optional', 'required', 'unused'}
 ARCHES = {'x86_64', 'aarch64'}
 SHELLS = {'su', 'shizuku', 'direct'}
@@ -34,6 +38,8 @@ SEMVER_RE = re.compile(
 )
 NAME_RE = re.compile(r'^[a-z0-9-]+$')
 PACKAGE_RE = re.compile(r'^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$')
+# Apple bundle identifier: reverse-DNS, at least two segments. Used with fullmatch (no trailing newline).
+BUNDLE_ID_RE = re.compile(r'[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+')
 SHA_RE = re.compile(r'^[0-9a-f]{64}$')
 FLAG_RE = re.compile(r'^--[a-z0-9][a-z0-9-]*$')
 
@@ -86,11 +92,41 @@ def _check_file_entry(where, entry, errors, template):
         errors.append(f'{where}.size: must be a positive integer (got {size!r})')
 
 
+def _is_plain_string(value):
+    """Non-empty, no surrounding whitespace, no control characters."""
+    return (
+        isinstance(value, str)
+        and value != ''
+        and value.strip() == value
+        and all(ord(c) >= 32 and ord(c) != 127 for c in value)
+    )
+
+
+def _check_ios(ios, errors):
+    if not isinstance(ios, dict):
+        errors.append('ios: must be an object with bundleId and bundleVersions')
+        return
+    bundle_id = ios.get('bundleId')
+    if not isinstance(bundle_id, str) or BUNDLE_ID_RE.fullmatch(bundle_id) is None:
+        errors.append(f'ios.bundleId: must be a reverse-DNS bundle identifier such as com.example.game (got {bundle_id!r})')
+    versions = ios.get('bundleVersions')
+    if not isinstance(versions, list) or not versions:
+        errors.append('ios.bundleVersions: must be a non-empty list of CFBundleVersion strings')
+    elif not all(_is_plain_string(v) for v in versions):
+        errors.append('ios.bundleVersions: every entry must be a non-empty string without surrounding whitespace or control characters')
+    elif len(set(versions)) != len(versions):
+        errors.append('ios.bundleVersions: entries must be distinct')
+
+
 def validate_manifest(data, template=False):
     """Return a list of contract violations (empty when the manifest is valid)."""
     errors = []
     if not isinstance(data, dict):
         return ['manifest: must be a JSON object']
+    platforms = data.get('platforms')
+    platform_keys = set(platforms) if isinstance(platforms, dict) else set()
+    needs_android = bool(platform_keys & ANDROID_PLATFORMS)
+    needs_ios = bool(platform_keys & IOS_PLATFORMS)
     if data.get('schema') != SCHEMA or not _is_int(data.get('schema')):
         errors.append(f'schema: must be {SCHEMA} (got {data.get("schema")!r})')
     if data.get('protocol') != PROTOCOL or not _is_int(data.get('protocol')):
@@ -101,26 +137,32 @@ def validate_manifest(data, template=False):
         errors.append(f'version: must be SemVer MAJOR.MINOR.PATCH[-pre] (got {data.get("version")!r})')
     if not is_semver(data.get('minManagerVersion')):
         errors.append('minManagerVersion: must be SemVer')
-    if not isinstance(data.get('package'), str) or not PACKAGE_RE.match(data['package']):
-        errors.append('package: must be an Android package name such as com.example.game')
+    # `package` and `versionCodes` are required for Android platforms, optional (but still
+    # validated when given) on an iOS-only manifest.
+    if 'package' in data or needs_android:
+        if not isinstance(data.get('package'), str) or not PACKAGE_RE.match(data['package']):
+            errors.append('package: must be an Android package name such as com.example.game')
 
-    codes = data.get('versionCodes')
-    if not isinstance(codes, list) or not codes:
-        errors.append('versionCodes: must be a non-empty list')
-    elif not all(_is_int(c) and c > 0 for c in codes):
-        errors.append('versionCodes: every entry must be a positive integer')
-    elif any(a >= b for a, b in zip(codes, codes[1:])):
-        errors.append('versionCodes: must be strictly ascending (sorted, no duplicates)')
+    if 'versionCodes' in data or needs_android:
+        codes = data.get('versionCodes')
+        if not isinstance(codes, list) or not codes:
+            errors.append('versionCodes: must be a non-empty list')
+        elif not all(_is_int(c) and c > 0 for c in codes):
+            errors.append('versionCodes: every entry must be a positive integer')
+        elif any(a >= b for a, b in zip(codes, codes[1:])):
+            errors.append('versionCodes: must be strictly ascending (sorted, no duplicates)')
+
+    if 'ios' in data:
+        _check_ios(data['ios'], errors)
+    elif needs_ios:
+        errors.append('ios: required when platforms include windows-ios')
 
     if data.get('root') not in ROOT_VALUES:
         errors.append(f'root: must be one of {sorted(ROOT_VALUES)} (got {data.get("root")!r})')
 
-    platforms = data.get('platforms')
-    platform_keys = set()
     if not isinstance(platforms, dict) or not platforms:
         errors.append('platforms: must be a non-empty object')
     else:
-        platform_keys = set(platforms)
         for key, entry in platforms.items():
             where = f'platforms.{key}'
             if key not in PLATFORMS:

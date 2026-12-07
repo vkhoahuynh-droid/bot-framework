@@ -51,6 +51,8 @@ pub enum InputMode {
     /// Shell `input` commands (no root; ~30-40 ms per sample). Named after its origin;
     /// on `android-local` it runs the same `input` commands through the local shell.
     Adb,
+    /// W3C actions through WebDriverAgent (`windows-ios` only; see [`crate::ios`]).
+    Wda,
 }
 
 impl FromStr for InputMode {
@@ -62,8 +64,9 @@ impl FromStr for InputMode {
             "inject" => Ok(Self::Inject),
             "root-evdev" | "evdev" => Ok(Self::RootEvdev),
             "adb" => Ok(Self::Adb),
+            "wda" => Ok(Self::Wda),
             other => Err(format!(
-                "invalid input mode {other:?} (expected auto, inject, root-evdev, or adb)"
+                "invalid input mode {other:?} (expected auto, inject, root-evdev, adb, or wda)"
             )),
         }
     }
@@ -77,6 +80,7 @@ impl InputMode {
             Self::Inject => "inject",
             Self::RootEvdev => "root-evdev",
             Self::Adb => "adb",
+            Self::Wda => "wda",
         }
     }
 }
@@ -139,14 +143,7 @@ pub enum Focus {
 /// Classifies `dumpsys window` output. `game_activities` are substrings that identify the
 /// game's own activities (e.g. `"UnityPlayer"`); record them at bring-up.
 pub fn parse_focus(dumpsys: &str, package: &str, game_activities: &[&str]) -> Focus {
-    // Prefer the focused app (stable during window transitions), then the focused window.
-    let component = ["mFocusedApp=", "mCurrentFocus="].iter().find_map(|key| {
-        let line = dumpsys.lines().find(|l| l.contains(key))?;
-        line.split_whitespace()
-            .find(|tok| tok.contains('/'))
-            .map(|tok| tok.trim_end_matches('}').to_string())
-    });
-    let Some(component) = component else {
+    let Some(component) = focused_component(dumpsys) else {
         return Focus::Unknown;
     };
     let (pkg, activity) = component.split_once('/').unwrap_or((&component, ""));
@@ -157,6 +154,26 @@ pub fn parse_focus(dumpsys: &str, package: &str, game_activities: &[&str]) -> Fo
     } else {
         Focus::GameAd(activity.to_string())
     }
+}
+
+/// `pkg/activity` of the focused app, or of the focused window when no app line exists.
+fn focused_component(dumpsys: &str) -> Option<String> {
+    // Prefer the focused app (stable during window transitions), then the focused window.
+    ["mFocusedApp=", "mCurrentFocus="].iter().find_map(|key| {
+        let line = dumpsys.lines().find(|l| l.contains(key))?;
+        line.split_whitespace()
+            .find(|tok| tok.contains('/'))
+            .map(|tok| tok.trim_end_matches('}').to_string())
+    })
+}
+
+/// Package name of the focused app in `dumpsys window` output (`None` when unknown).
+pub fn parse_focused_package(dumpsys: &str) -> Option<String> {
+    let component = focused_component(dumpsys)?;
+    let pkg = component
+        .split_once('/')
+        .map_or(component.as_str(), |(p, _)| p);
+    (!pkg.is_empty()).then(|| pkg.to_string())
 }
 
 /// `windows-adb` transport: every command goes through `adb -s <target>` from the PC.
@@ -399,6 +416,11 @@ impl<T: DeviceTransport> Device<T> {
                 eprintln!("[input] mode=inject (app_process, non-root)");
             }
             InputMode::Adb => eprintln!("[input] mode=adb (shell input, non-root)"),
+            InputMode::Wda => {
+                return Err(TransportError::Unsupported(
+                    "input mode wda requires --platform windows-ios (IosWdaDevice)".to_string(),
+                ))
+            }
             InputMode::RootEvdev => {
                 let ev = self
                     .detect_root_evdev()
@@ -722,15 +744,41 @@ mod tests {
         assert_eq!("inject".parse::<InputMode>(), Ok(InputMode::Inject));
         assert_eq!("root-evdev".parse::<InputMode>(), Ok(InputMode::RootEvdev));
         assert_eq!("auto".parse::<InputMode>(), Ok(InputMode::Auto));
+        assert_eq!("wda".parse::<InputMode>(), Ok(InputMode::Wda));
         assert!("unknown".parse::<InputMode>().is_err());
         for m in [
             InputMode::Auto,
             InputMode::Inject,
             InputMode::RootEvdev,
             InputMode::Adb,
+            InputMode::Wda,
         ] {
             assert_eq!(m.as_str().parse::<InputMode>(), Ok(m));
         }
+    }
+
+    #[test]
+    fn wda_input_mode_is_rejected_on_android() {
+        let mut dev = Device::from_transport(MockTransport::new());
+        assert!(matches!(
+            dev.configure_input_mode(InputMode::Wda),
+            Err(TransportError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn parses_focused_package() {
+        let out = "  mCurrentFocus=Window{1 u0 com.example.game/com.unity3d.player.UnityPlayerActivity}\n  mFocusedApp=ActivityRecord{2 u0 com.android.vending/.AssetBrowserActivity t19}";
+        assert_eq!(
+            parse_focused_package(out).as_deref(),
+            Some("com.android.vending")
+        );
+        assert_eq!(
+            parse_focused_package("  mCurrentFocus=Window{1 u0 com.example.game/x.Main}")
+                .as_deref(),
+            Some("com.example.game")
+        );
+        assert_eq!(parse_focused_package("mCurrentFocus=null"), None);
     }
 
     #[test]

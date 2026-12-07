@@ -50,6 +50,15 @@ pub enum TransportError {
         context: String,
         source: io::Error,
     },
+    /// A WebDriverAgent request failed (`windows-ios`): HTTP error status (`status`), a WDA
+    /// error payload, or a malformed/unexpected response (`status: None`).
+    Wda {
+        status: Option<u16>,
+        message: String,
+    },
+    /// The operation does not exist on this platform (e.g. a shell command on
+    /// `windows-ios`, or input mode `wda` on Android).
+    Unsupported(String),
 }
 
 impl fmt::Display for TransportError {
@@ -63,6 +72,15 @@ impl fmt::Display for TransportError {
             Self::RootUnavailable => write!(f, "root requested but unavailable on target"),
             Self::Injector(e) => write!(f, "touch injector failed: {e}"),
             Self::Io { context, source } => write!(f, "{context}: {source}"),
+            Self::Wda {
+                status: Some(s),
+                message,
+            } => write!(f, "WDA request failed (HTTP {s}): {message}"),
+            Self::Wda {
+                status: None,
+                message,
+            } => write!(f, "WDA request failed: {message}"),
+            Self::Unsupported(what) => write!(f, "unsupported on this platform: {what}"),
         }
     }
 }

@@ -216,14 +216,21 @@ pub fn check_gates(
     version_code: Option<u64>,
     allow_untested: bool,
 ) -> Gate {
+    if !manifest.platforms.contains_key(crate::manifest::PLATFORM) {
+        return Gate::Skip(format!(
+            "no {} build in this release",
+            crate::manifest::PLATFORM
+        ));
+    }
     if manifest.root_required() && !root.root {
         return Gate::Skip(format!(
             "{} requires root and the device has none",
             manifest.name
         ));
     }
+    let pkg = manifest.package.as_deref().unwrap_or("<missing package>");
     match version_code {
-        None => Gate::Skip(format!("{} is not installed", manifest.package)),
+        None => Gate::Skip(format!("{pkg} is not installed")),
         Some(code) if manifest.supports_version_code(code) => Gate::Run {
             allow_untested: false,
         },
@@ -232,7 +239,41 @@ pub fn check_gates(
         },
         Some(code) => Gate::Skip(format!(
             "game versionCode {code} is not in {:?} (set allow_untested_version to try it)",
-            manifest.version_codes
+            manifest.version_codes.as_deref().unwrap_or(&[])
+        )),
+    }
+}
+
+/// Manifest gate for `windows-ios`: `root` is ignored, and `CFBundleVersion` is checked as an
+/// exact string against `ios.bundleVersions` unless `allow_untested` is set.
+pub fn check_ios_gates(
+    manifest: &Manifest,
+    bundle_version: Option<&str>,
+    allow_untested: bool,
+) -> Gate {
+    if !manifest
+        .platforms
+        .contains_key(crate::manifest::PLATFORM_IOS)
+    {
+        return Gate::Skip(format!(
+            "no {} build in this release",
+            crate::manifest::PLATFORM_IOS
+        ));
+    }
+    let Some(ios) = &manifest.ios else {
+        return Gate::Skip("manifest has no ios section".into());
+    };
+    match bundle_version {
+        None => Gate::Skip(format!("{} is not installed", ios.bundle_id)),
+        Some(v) if manifest.supports_ios_bundle_version(v) => Gate::Run {
+            allow_untested: false,
+        },
+        Some(_) if allow_untested => Gate::Run {
+            allow_untested: true,
+        },
+        Some(v) => Gate::Skip(format!(
+            "game CFBundleVersion {v:?} is not in {:?} (set allow_untested_version to try it)",
+            ios.bundle_versions
         )),
     }
 }

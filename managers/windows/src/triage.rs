@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 
 pub const REPORTED_FILE: &str = "reported.json";
 pub const MARKER: &str = "bot-failure-fingerprint:";
+pub const NEEDS_HUMAN_LABEL: &str = "needs-human";
+pub const IOS_SIGNING_MARKER: &str = "ios-wda-signing-expired:";
 /// Triage reasons added after the run (they do not change what failed).
 const ROLLBACK_REASON: &str = "auto-rolled back";
 /// GitHub limits bursts of content creation; the rest waits for the next pass.
@@ -696,6 +698,90 @@ pub fn pending_count(mgr: &Manager) -> usize {
         .iter()
         .filter(|r| r.needs_triage && !reported.runs.contains_key(&r.run_id))
         .count()
+}
+
+/// Opens (or deduplicates) a `needs-human` issue when an iPhone's WDA signing expires.
+/// Never applies `bot-failure`: signing expiry means SideStore's daily refresh was missed, not a
+/// bot bug. Never includes Apple credentials or pairing keys.
+pub fn report_ios_signing_expired(
+    mgr: &Manager,
+    udid: &str,
+    device_label: &str,
+    runner_bundle_id: &str,
+    expires_utc: &str,
+    detail: &str,
+) -> Result<Option<(u64, String)>, String> {
+    if !mgr.cfg.fix_loop.enabled {
+        return Ok(None);
+    }
+    let Some(gh) = mgr.github.as_deref() else {
+        return Ok(None);
+    };
+    if !gh.has_token() {
+        return Ok(None);
+    }
+    let repo = mgr
+        .cfg
+        .fix_loop
+        .diagnostics_repo
+        .as_deref()
+        .or_else(|| {
+            mgr.cfg
+                .bots
+                .iter()
+                .find(|b| b.enabled)
+                .map(|b| b.repo.as_str())
+        })
+        .ok_or_else(|| "no repo configured for needs-human issue".to_string())?;
+    let marker = format!("<!-- {IOS_SIGNING_MARKER} {} -->", safe_component(udid));
+    if let Ok(open) = gh.open_issues(repo, NEEDS_HUMAN_LABEL) {
+        if let Some(existing) = open
+            .into_iter()
+            .find(|i| i.body.as_deref().is_some_and(|b| b.contains(&marker)))
+        {
+            return Ok(Some((existing.number, existing.html_url)));
+        }
+    }
+    let _ = gh.ensure_label(
+        repo,
+        NEEDS_HUMAN_LABEL,
+        "fbca04",
+        "Requires human intervention (not an automated bot-failure fix)",
+    );
+    let safe_udid = md_safe(udid, &mgr.secrets, 80);
+    let safe_label = md_safe(device_label, &mgr.secrets, 80);
+    let safe_runner = md_safe(runner_bundle_id, &mgr.secrets, 120);
+    let safe_detail = md_safe(detail, &mgr.secrets, 300);
+    let title = format!("[needs-human] iOS WDA signing expired on {safe_label}");
+    let meta = json!({
+        "schema": 1,
+        "kind": "ios_wda_signing_expired",
+        "manager": "windows",
+        "manager_version": MANAGER_VERSION,
+        "udid": udid,
+        "device": device_label,
+        "wda_bundle_id": runner_bundle_id,
+        "expires_utc": expires_utc,
+    });
+    let body = format!(
+        "{marker}\n\n\
+         WebDriverAgent signing has expired on **{safe_label}** (`{safe_udid}`).\n\n\
+         This phone has been **paused** in `bot-manager`. Signing expiry is not a bot failure \
+         (it means SideStore's daily refresh was missed) and is treated as a neutral `device` \
+         outcome in the health gate.\n\n\
+         - **WDA bundle ID:** `{safe_runner}`\n\
+         - **Expiry (UTC):** `{expires_utc}`\n\
+         - **Detail:** {safe_detail}\n\n\
+         ### Recovery\n\
+         1. Unlock the iPhone and connect LocalDevVPN on Wi-Fi.\n\
+         2. Open **SideStore** and run **Refresh All Apps** (or reinstall WDA via SideStore / iloader).\n\
+         3. The manager will automatically unpause this phone on the next check once a valid \
+         provisioning profile is seen.\n\n\
+         ```json\n{}\n```\n",
+        fenced_json(&meta)
+    );
+    let issue = gh.create_issue(repo, &title, &body, &[NEEDS_HUMAN_LABEL.to_string()])?;
+    Ok(Some((issue.number, issue.html_url)))
 }
 
 #[cfg(test)]

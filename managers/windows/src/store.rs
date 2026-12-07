@@ -129,9 +129,23 @@ pub struct Installed {
     pub version: String,
     pub dir: PathBuf,
     pub manifest: Manifest,
+    /// Keyed by Windows platform (`windows-adb`, `windows-ios`): only the ones this release
+    /// has a build for.
+    pub platforms: BTreeMap<String, PlatformInstall>,
+}
+
+/// One platform's verified executable and assets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformInstall {
     pub exe: PathBuf,
-    /// `(flag, absolute path)` for each `windows-adb` asset.
+    /// `(flag, absolute path)` for each asset that lists this platform.
     pub assets: Vec<(String, PathBuf)>,
+}
+
+impl Installed {
+    pub fn for_platform(&self, platform: &str) -> Option<&PlatformInstall> {
+        self.platforms.get(platform)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,22 +236,34 @@ impl Store {
                 manifest.name, manifest.version
             ));
         }
-        let mut exe = None;
-        let mut assets = Vec::new();
-        for f in manifest.windows_files() {
-            let path = dir.join(&f.file);
-            check_file(&path, f.size, &f.sha256).map_err(|e| format!("{bot} {version}: {e}"))?;
-            match f.arg {
-                None => exe = Some(path),
-                Some(arg) => assets.push((arg, path)),
+        for f in manifest.manager_files() {
+            check_file(&dir.join(&f.file), f.size, &f.sha256)
+                .map_err(|e| format!("{bot} {version}: {e}"))?;
+        }
+        let mut platforms = BTreeMap::new();
+        for platform in manifest.windows_platforms() {
+            let mut exe = None;
+            let mut assets = Vec::new();
+            for f in manifest.files_for_platform(platform) {
+                let path = dir.join(&f.file);
+                match f.arg {
+                    None => exe = Some(path),
+                    Some(arg) => assets.push((arg, path)),
+                }
             }
+            let exe = exe.ok_or_else(|| format!("{bot} {version}: no {platform} executable"))?;
+            platforms.insert(platform.to_string(), PlatformInstall { exe, assets });
+        }
+        if platforms.is_empty() {
+            return Err(format!(
+                "{bot} {version}: no windows-adb or windows-ios build"
+            ));
         }
         Ok(Installed {
             version: version.to_string(),
-            exe: exe.ok_or("no windows-adb executable")?,
             dir,
             manifest,
-            assets,
+            platforms,
         })
     }
 
@@ -330,7 +356,7 @@ impl Store {
         fs::create_dir_all(&staging)
             .map_err(|e| format!("cannot create {}: {e}", staging.display()))?;
         let result = (|| -> Result<(), String> {
-            for f in manifest.windows_files() {
+            for f in manifest.manager_files() {
                 let asset = release.asset(&f.file).ok_or_else(|| {
                     format!(
                         "{}: {} is not attached to {}",
@@ -650,6 +676,139 @@ pub mod tests {
         ]
     }
 
+    /// Release files for a `windows-ios` bot: iOS-only, or (`dual`) also `windows-adb` with a
+    /// shared asset that lists both platforms.
+    pub fn ios_release_files(
+        name: &str,
+        version: &str,
+        exe_body: &[u8],
+        dual: bool,
+    ) -> Vec<(String, Vec<u8>)> {
+        let ios_exe = format!("{name}-{version}-windows-ios-x86_64.exe");
+        let data = format!("{name}-data-{version}.bin");
+        let data_body = format!("data {version}").into_bytes();
+        let mut manifest = serde_json::json!({
+            "schema": 1, "name": name, "version": version, "protocol": 1,
+            "minManagerVersion": "0.1.0", "root": "unused",
+            "ios": {"bundleId": "com.example.game", "bundleVersions": ["412"]},
+            "platforms": {
+                "windows-ios": {"file": ios_exe, "sha256": sha256_hex(exe_body), "size": exe_body.len(), "arch": "x86_64"}
+            },
+            "assets": [{"name": "levels", "file": data, "sha256": sha256_hex(&data_body), "size": data_body.len(),
+                        "platforms": ["windows-ios"], "arg": "--level-data"}]
+        });
+        let mut files = vec![(ios_exe, exe_body.to_vec()), (data, data_body)];
+        if dual {
+            let adb_exe = format!("{name}-{version}-windows-x86_64.exe");
+            let adb_body = format!("adb exe {version}").into_bytes();
+            manifest["package"] = "com.example.game".into();
+            manifest["versionCodes"] = serde_json::json!([300871]);
+            manifest["platforms"]["windows-adb"] = serde_json::json!({
+                "file": adb_exe, "sha256": sha256_hex(&adb_body), "size": adb_body.len(), "arch": "x86_64"});
+            manifest["assets"][0]["platforms"] = serde_json::json!(["windows-adb", "windows-ios"]);
+            files.push((adb_exe, adb_body));
+        }
+        files.insert(
+            0,
+            (
+                "bot.json".into(),
+                serde_json::to_vec_pretty(&manifest).expect("json"),
+            ),
+        );
+        files
+    }
+
+    pub fn publish_ios(src: &FakeSource, name: &str, version: &str, dual: bool, published: &str) {
+        let files = ios_release_files(name, version, format!("ios exe {version}").as_bytes(), dual);
+        let refs: Vec<(&str, Vec<u8>)> =
+            files.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+        src.add(&format!("v{version}"), false, published, &refs);
+    }
+
+    #[test]
+    fn ios_only_releases_install_switch_and_roll_back() {
+        let t = TempDir::new("store-ios");
+        let store = Store::new(t.path(), "0.1.0");
+        let src = FakeSource::default();
+        let bot = bot_config("tiles");
+        publish_ios(&src, "tiles", "1.0.0", false, "2026-12-01T00:00:00Z");
+        assert!(matches!(
+            store.sync(&bot, Channel::Stable, &src),
+            Ok(SyncOutcome::Installed { .. })
+        ));
+        let inst = store
+            .installed("tiles", Channel::Stable)
+            .expect("installed");
+        assert!(inst.for_platform("windows-adb").is_none());
+        let ios = inst.for_platform("windows-ios").expect("ios build");
+        assert!(ios.exe.ends_with("tiles-1.0.0-windows-ios-x86_64.exe"));
+        assert_eq!(ios.assets.len(), 1);
+        assert_eq!(ios.assets[0].0, "--level-data");
+        assert_eq!(inst.manifest.package, None);
+
+        publish_ios(&src, "tiles", "1.1.0", false, "2026-12-02T00:00:00Z");
+        store.sync(&bot, Channel::Stable, &src).expect("1.1.0");
+        assert_eq!(
+            store.rollback("tiles", Channel::Stable),
+            Ok(("1.1.0".into(), "1.0.0".into()))
+        );
+        // A tampered iOS exe makes the version unusable (and blocks rolling back to it).
+        let exe = store
+            .version_dir("tiles", "1.1.0")
+            .join("tiles-1.1.0-windows-ios-x86_64.exe");
+        fs::write(&exe, b"ios exe 1.1.X").expect("tamper");
+        assert!(store
+            .rollback("tiles", Channel::Stable)
+            .expect_err("tampered")
+            .contains("SHA-256"));
+        assert_eq!(
+            store
+                .installed("tiles", Channel::Stable)
+                .expect("cur")
+                .version,
+            "1.0.0"
+        );
+    }
+
+    #[test]
+    fn dual_platform_releases_install_both_builds_and_share_assets() {
+        let t = TempDir::new("store-dual");
+        let store = Store::new(t.path(), "0.1.0");
+        let src = FakeSource::default();
+        let bot = bot_config("tiles");
+        publish_ios(&src, "tiles", "2.0.0", true, "2026-12-01T00:00:00Z");
+        store.sync(&bot, Channel::Stable, &src).expect("sync");
+        let downloaded = src.downloads.lock().expect("lock").clone();
+        assert_eq!(
+            downloaded
+                .iter()
+                .filter(|d| d.starts_with("tiles-data"))
+                .count(),
+            1,
+            "a shared asset is downloaded once: {downloaded:?}"
+        );
+        let inst = store
+            .installed("tiles", Channel::Stable)
+            .expect("installed");
+        let adb = inst.for_platform("windows-adb").expect("adb");
+        let ios = inst.for_platform("windows-ios").expect("ios");
+        assert!(adb.exe.ends_with("tiles-2.0.0-windows-x86_64.exe"));
+        assert!(ios.exe.ends_with("tiles-2.0.0-windows-ios-x86_64.exe"));
+        assert_eq!(adb.assets, ios.assets);
+        // Deleting the iOS exe breaks the whole version (both builds are verified).
+        fs::remove_file(&ios.exe).expect("rm");
+        assert!(store
+            .installed("tiles", Channel::Stable)
+            .expect_err("missing")
+            .contains("missing"));
+        // sync repairs it.
+        assert!(matches!(
+            store.sync(&bot, Channel::Stable, &src),
+            Ok(SyncOutcome::Installed { .. })
+        ));
+        assert!(store.installed("tiles", Channel::Stable).is_ok());
+    }
+
     pub fn publish(src: &FakeSource, name: &str, version: &str, pre: bool, published: &str) {
         let files = release_files(name, version, format!("exe {version}").as_bytes());
         let refs: Vec<(&str, Vec<u8>)> =
@@ -686,9 +845,14 @@ pub mod tests {
                 previous: None
             })
         );
-        let inst = store
+        let installed = store
             .installed("fillwords", Channel::Beta)
             .expect("installed");
+        assert_eq!(
+            installed.platforms.keys().collect::<Vec<_>>(),
+            vec!["windows-adb"]
+        );
+        let inst = installed.for_platform("windows-adb").expect("adb build");
         assert_eq!(
             inst.exe.file_name().and_then(|n| n.to_str()),
             Some("fillwords-0.2.0-beta.1-windows-x86_64.exe")

@@ -352,3 +352,422 @@ fn health_gate_rolls_back_bad_versions_and_reports_them() {
     assert!(m.sync(None));
     assert_eq!(stable(&m).current.as_deref(), Some("1.3.0"));
 }
+
+/// Minimal valid PNG header + IHDR chunk carrying exact `(w, h)` dimensions (enough for
+/// `png_dimensions` and PNG signature checks in `IosWdaDevice`).
+fn png_base64_for_dimensions(w: u32, h: u32) -> String {
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&w.to_be_bytes());
+    png.extend_from_slice(&h.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in png.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Builds the template's `contract_bot` example once and returns its executable bytes.
+fn build_contract_bot_exe() -> Vec<u8> {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../templates/rust-android-driver/Cargo.toml");
+    let status = std::process::Command::new("cargo")
+        .args([
+            "build",
+            "--quiet",
+            "--manifest-path",
+            &manifest.to_string_lossy(),
+            "--example",
+            "contract_bot",
+        ])
+        .status()
+        .expect("run cargo build --example contract_bot");
+    assert!(status.success(), "building contract_bot failed: {status}");
+    let exe = manifest
+        .parent()
+        .expect("parent")
+        .join("target/debug/examples/contract_bot.exe");
+    fs::read(&exe).expect("read contract_bot.exe")
+}
+
+struct StubWda {
+    port: u16,
+    log: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+    stop: Arc<AtomicBool>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+/// Starts a loopback stub WDA HTTP server with iPhone 16e geometry (1170x2532 px / 390x844 pt).
+fn start_stub_wda_16e() -> StubWda {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub wda");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let port = listener.local_addr().expect("addr").port();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log_c = log.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = stop.clone();
+    let png_b64 = png_base64_for_dimensions(1170, 2532);
+
+    let handle = std::thread::spawn(move || {
+        while !stop_c.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = stream.read(&mut tmp) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if buf.len() >= end + content_len {
+                        break;
+                    }
+                }
+            }
+            let Some(end) = header_end else { continue };
+            let head = String::from_utf8_lossy(&buf[..end]).to_string();
+            let first = head.lines().next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("").to_string();
+            let body = String::from_utf8_lossy(&buf[end..end + content_len]).to_string();
+            log_c
+                .lock()
+                .expect("lock")
+                .push((method.clone(), path.clone(), body));
+
+            let resp_body = match (method.as_str(), path.as_str()) {
+                ("GET", "/status") => {
+                    r#"{"value":{"ready":true,"state":"success"},"sessionId":null}"#.to_string()
+                }
+                ("POST", "/session") => {
+                    r#"{"value":{"sessionId":"sid-16e","capabilities":{}}}"#.to_string()
+                }
+                ("GET", "/session/sid-16e/screenshot") | ("GET", "/screenshot") => {
+                    format!(r#"{{"value":"{png_b64}","sessionId":"sid-16e"}}"#)
+                }
+                ("GET", "/session/sid-16e/window/size") => {
+                    r#"{"value":{"width":390,"height":844},"sessionId":"sid-16e"}"#.to_string()
+                }
+                ("GET", "/wda/activeAppInfo") | ("GET", "/session/sid-16e/wda/activeAppInfo") => {
+                    r#"{"value":{"bundleId":"com.example.game","pid":42},"sessionId":"sid-16e"}"#
+                        .to_string()
+                }
+                ("POST", "/session/sid-16e/actions") => {
+                    r#"{"value":null,"sessionId":"sid-16e"}"#.to_string()
+                }
+                ("DELETE", "/session/sid-16e") => r#"{"value":null,"sessionId":null}"#.to_string(),
+                _ => r#"{"value":null}"#.to_string(),
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    StubWda {
+        port,
+        log,
+        stop,
+        handle,
+    }
+}
+
+fn publish_ios_release(src: &FakeSource, version: &str, published: &str, exe_bytes: &[u8]) {
+    let exe = format!("contract-bot-{version}-windows-ios-x86_64.exe");
+    let manifest = serde_json::json!({
+        "schema": 1,
+        "name": "contract-bot",
+        "version": version,
+        "protocol": 1,
+        "minManagerVersion": "0.1.0",
+        "root": "unused",
+        "ios": {
+            "bundleId": "com.example.game",
+            "bundleVersions": ["412"]
+        },
+        "platforms": {
+            "windows-ios": {
+                "file": exe,
+                "sha256": sha256_hex(exe_bytes),
+                "size": exe_bytes.len(),
+                "arch": "x86_64"
+            }
+        }
+    });
+    src.add(
+        &format!("v{version}"),
+        false,
+        published,
+        &[
+            ("bot.json", serde_json::to_vec(&manifest).expect("json")),
+            (&exe, exe_bytes.to_vec()),
+        ],
+    );
+}
+
+#[test]
+fn ios_contract_bot_runs_end_to_end_against_stub_wda_16e() {
+    use crate::config::{Channel, Config};
+    use crate::ios::fake::{FakeHttp, FakeIosTool, FakeProvision};
+    use crate::ios::{IosHost, Timing};
+    use crate::store::Health;
+
+    let udid = "00008140-001A2B3C4D5E6F70";
+    let stub = start_stub_wda_16e();
+    let wda_port = stub.port;
+    let wda_log = stub.log;
+    let stop = stub.stop;
+    let handle = stub.handle;
+    let exe_bytes = build_contract_bot_exe();
+
+    let t = TempDir::new("itest-ios-e2e");
+    let src = FakeSource::default();
+    publish_ios_release(&src, "1.0.0", "2026-12-07T00:00:00Z", &exe_bytes);
+
+    let cfg_json = format!(
+        r#"{{
+            "bots": [{{"name":"contract-bot","repo":"o/contract-bot","max_levels":1,"stall_timeout_secs":30}}],
+            "ios": {{
+                "enabled": true,
+                "wda_port_range": [{wda_port}, {}],
+                "tunnel_port_range": [61100, 61131],
+                "wda_bundle_suffix": "AB12CD34EF"
+            }}
+        }}"#,
+        wda_port + 5
+    );
+    let mut cfg = Config::parse(&cfg_json).expect("cfg");
+    cfg.data_dir = Some(t.path().join("data"));
+
+    let future = (chrono::Utc::now() + chrono::Duration::hours(120))
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string();
+    let prov_json = serde_json::json!([{
+        "UUID": "p1",
+        "ProvisionedDevices": [udid],
+        "TeamIdentifier": ["AB12CD34EF"],
+        "ExpirationDate": future,
+        "Entitlements": {
+            "application-identifier": "AB12CD34EF.com.facebook.WebDriverAgentRunner.xctrunner.AB12CD34EF"
+        }
+    }])
+    .to_string();
+    let fast = Timing {
+        tunnel_ready: Duration::from_millis(200),
+        wda_ready: Duration::from_millis(200),
+        poll: Duration::from_millis(5),
+    };
+    let ios_host = IosHost::new(
+        &cfg,
+        Box::new(FakeIosTool::iphone(udid, "27.0.1")),
+        Some(Box::new(FakeProvision::new(&prov_json))),
+        Box::new(FakeHttp::healthy()),
+    )
+    .with_timing(fast);
+
+    let mgr = Manager::new(
+        cfg,
+        Box::new(FakeAdb::new(&[("devices -l", 0, "")])),
+        Box::new(src),
+    )
+    .with_ios(ios_host);
+    assert!(mgr.sync(None));
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let results = run_once(&mgr, None, Some(udid), &cancel).expect("run_once ios");
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+
+    assert_eq!(results.len(), 1, "{results:?}");
+    let PassResult::Ran(rec) = &results[0] else {
+        panic!("expected Ran, got {:?}", results[0]);
+    };
+    assert_eq!(rec.outcome, "ok", "{rec:?}");
+    assert_eq!(rec.levels_done, 1);
+    assert!(
+        rec.protocol_warnings.is_empty(),
+        "{:?}",
+        rec.protocol_warnings
+    );
+
+    // Check report.json written by contract_bot.
+    let report: serde_json::Value = serde_json::from_slice(
+        &fs::read(std::path::Path::new(&rec.run_dir).join("report.json")).expect("report.json"),
+    )
+    .expect("json");
+    assert_eq!(report["platform"], "windows-ios");
+    assert_eq!(report["transport"], format!("wda:{udid}"));
+    assert_eq!(report["input_mode"], "wda");
+    assert_eq!(report["root"], false);
+
+    // Check WDA received iPhone 16e @3x scaled centre tap: (1170/2)/3 = 195, (2532/2)/3 = 422.
+    let calls = wda_log.lock().expect("log").clone();
+    assert!(calls.iter().any(|(m, p, _)| m == "GET" && p == "/status"));
+    assert!(calls.iter().any(|(m, p, _)| m == "POST" && p == "/session"));
+    assert!(calls
+        .iter()
+        .any(|(m, p, _)| m == "GET" && p == "/session/sid-16e/screenshot"));
+    assert!(calls
+        .iter()
+        .any(|(m, p, _)| m == "GET" && p == "/session/sid-16e/window/size"));
+    let action_body = calls
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == "/session/sid-16e/actions")
+        .map(|(_, _, b)| b.clone())
+        .expect("W3C actions request");
+    let action_json: serde_json::Value = serde_json::from_str(&action_body).expect("actions json");
+    let first_move = &action_json["actions"][0]["actions"][0];
+    assert_eq!(first_move["x"], 195, "16e @3x scaled x: {action_body}");
+    assert_eq!(first_move["y"], 422, "16e @3x scaled y: {action_body}");
+    assert!(calls
+        .iter()
+        .any(|(m, p, _)| m == "DELETE" && p == "/session/sid-16e"));
+
+    // Health gate promoted the windows-ios release to healthy.
+    let st = mgr.store.load_state("contract-bot");
+    assert_eq!(
+        st.channels[Channel::Stable.as_str()].health,
+        Health::Healthy
+    );
+}
+
+#[test]
+fn ios_signing_expiry_pauses_phone_and_opens_needs_human_only() {
+    use crate::config::{Channel, Config};
+    use crate::ios::fake::{FakeHttp, FakeIosTool, FakeProvision};
+    use crate::ios::{IosHost, Timing};
+    use crate::release::fake::FakeGitHub;
+    use crate::store::Health;
+
+    let udid = "00008140-001A2B3C4D5E6F70";
+    let t = TempDir::new("itest-ios-expired");
+    let src = FakeSource::default();
+    publish_ios_release(&src, "1.0.0", "2026-12-07T00:00:00Z", b"fake-exe");
+
+    let mut cfg = Config::parse(
+        r#"{
+            "bots": [{"name":"contract-bot","repo":"o/contract-bot","max_levels":1}],
+            "fix_loop": {"enabled": true, "diagnostics_repo": "o/diag"},
+            "ios": {"enabled": true, "wda_bundle_suffix": "AB12CD34EF"}
+        }"#,
+    )
+    .expect("cfg");
+    cfg.data_dir = Some(t.path().join("data"));
+
+    let prov_json = serde_json::json!([{
+        "UUID": "p-expired",
+        "ProvisionedDevices": [udid],
+        "TeamIdentifier": ["AB12CD34EF"],
+        "ExpirationDate": "2020-01-01T00:00:00",
+        "Entitlements": {
+            "application-identifier": "AB12CD34EF.com.facebook.WebDriverAgentRunner.xctrunner.AB12CD34EF"
+        }
+    }])
+    .to_string();
+    let fast = Timing {
+        tunnel_ready: Duration::from_millis(200),
+        wda_ready: Duration::from_millis(200),
+        poll: Duration::from_millis(5),
+    };
+    let ios_host = IosHost::new(
+        &cfg,
+        Box::new(FakeIosTool::iphone(udid, "27.0.1")),
+        Some(Box::new(FakeProvision::new(&prov_json))),
+        Box::new(FakeHttp::healthy()),
+    )
+    .with_timing(fast);
+
+    let gh = Arc::new(FakeGitHub::new());
+    let mgr = Manager::new(
+        cfg,
+        Box::new(FakeAdb::new(&[("devices -l", 0, "")])),
+        Box::new(src),
+    )
+    .with_ios(ios_host)
+    .with_github(
+        Box::new(gh.clone()),
+        vec!["ghp_secret_token_1234567890".into()],
+    );
+    assert!(mgr.sync(None));
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let first = run_once(&mgr, None, Some(udid), &cancel).expect("first pass");
+    assert!(
+        matches!(&first[0], PassResult::Skipped { reason, .. } if reason.contains("expired")),
+        "{first:?}"
+    );
+    assert!(mgr.ios.as_ref().expect("ios").pauses.get(udid).is_some());
+
+    // Exactly one `needs-human` issue, NEVER `bot-failure`.
+    {
+        let issues = gh.issues.lock().expect("gh");
+        assert_eq!(issues.len(), 1, "{:?}", *issues);
+        assert_eq!(issues[0].labels, vec!["needs-human".to_string()]);
+        assert!(!issues[0].labels.contains(&"bot-failure".to_string()));
+        assert!(issues[0].issue.body.as_deref().unwrap_or("").contains(udid));
+    }
+
+    // Health gate stayed Pending with 0 failures (neutral `device` outcome, no rollback/quarantine).
+    let ch = &mgr.store.load_state("contract-bot").channels[Channel::Stable.as_str()];
+    assert!(
+        matches!(
+            ch.health,
+            Health::Pending {
+                consecutive_ok: 0,
+                consecutive_fail: 0,
+                ..
+            }
+        ),
+        "{:?}",
+        ch.health
+    );
+    assert!(ch.quarantined.is_empty());
+
+    // Second pass while still expired does not open a duplicate issue.
+    let second = run_once(&mgr, None, Some(udid), &cancel).expect("second pass");
+    assert!(matches!(&second[0], PassResult::Skipped { .. }));
+    assert_eq!(gh.issues.lock().expect("gh").len(), 1);
+}

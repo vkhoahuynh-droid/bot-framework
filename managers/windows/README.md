@@ -66,7 +66,8 @@ Notes:
 ## Commands
 
 ```text
-bot-manager [--config manager.json] devices        # adb devices, root, game versionCode, per-bot gate
+bot-manager [--config manager.json] devices        # adb and iOS devices, gates and signing state
+bot-manager ios doctor [--device <udid>]           # check go-ios, usbmuxd, iOS version, DDI, tunnel, WDA, expiry
 bot-manager sync [--bot fillwords]                 # install the newest release of each channel in use
 bot-manager rollback fillwords [--channel beta]    # current <-> previous, after re-verifying previous
 bot-manager run-once [--bot fillwords] [--device 127.0.0.1:16480]
@@ -97,7 +98,8 @@ Exit codes:
 | `collect` | Reads `report.json`. It copies `unknown/` and the `last_*.png` failure screens to `collected/unknowns/<bot>/<run_id>/`, along with an `index.json`, and appends a `RunRecord` to `collected/history.jsonl`. |
 | `store` (health) | After a sync installs a new version, the channel's `health` is `pending`. Each finished run of that version counts as clean, failed or neutral. The gate promotes the version to `healthy`, or after repeated failures rolls back to `previous` and adds the failed version to the channel's `quarantined` list, which `sync` skips. Both live in `state.json`, and Phase 2 state files still load. |
 | `bundle` | Builds a deterministic, stored `.zip` of one collected run with `record.json` and a `bundle.json` index. Files go in priority order under `max_bundle_bytes`: logs keep their tail, screens that do not fit are left out. The GitHub token, and anything shaped like a GitHub token in text, is scrubbed first. |
-| `triage` | Reports each unreported `needs_triage` run. It checks dedup by fingerprint (local `collected/reported.json` first, then open issues with the queue label). For a new failure it ensures the labels, uploads the bundle to the draft release and opens the issue with a metadata JSON block. A known one gets at most one occurrence comment per window, and an auto-rollback always gets one. Failed reports are retried. |
+| `triage` | Reports each unreported `needs_triage` run. It checks dedup by fingerprint (local `collected/reported.json` first, then open issues with the queue label). For a new failure it ensures the labels, uploads the bundle to the draft release and opens the issue with a metadata JSON block. A known one gets at most one occurrence comment per window, and an auto-rollback always gets one. Failed reports are retried. For expired iOS WDA signing, opens a deduplicated `needs-human` issue (never `bot-failure`). |
+| `ios` | Drives stock iPhones over USB via pinned `go-ios v1.3.2` (userspace tunnel, DDI mount, `ios ui run wda`, app/version query) and optional `pymobiledevice3 11.70.0` (`provision list` only). Implements `ios doctor` (with the verified iOS `27.0.x` ceiling warning), single WDA runner relaunch on `/status` failure (SideStore refresh recovery), 24 h signing-expiry warning, and expiry pause with neutral health-gate handling. See `docs/ios-setup.md` and `protocols/ios-host.md`. |
 
 `needs_triage` (input for the fix loop) is true for any of these:
 - outcome `error`, `bad_args`, `stuck`, `spawn_error` or `unsupported_game`;
