@@ -1,7 +1,192 @@
 {
   "schema": 1,
-  "next_item_id": 1,
-  "items": [],
+  "next_item_id": 10,
+  "items": [
+    {
+      "id": "EXP-001",
+      "tag": "root-namespace",
+      "count": 1,
+      "summary": "On KernelSU (\"Inherited\" mount namespace) plus Android 11+ app-data isolation, a root shell started from the manager app cannot see the game's /data/data; the bot exited bad_args. MuMu's su runs in the global namespace and hid the bug",
+      "proposed_target": "protocols/android-rea.md",
+      "status": "open",
+      "first_seen": "2026-12-07",
+      "last_seen": "2026-12-07",
+      "seen_in": [
+        "fillwords-phone-bringup-measured-vision"
+      ],
+      "notes": [
+        "proposal: Document the KernelSU/Magisk mount-namespace trap in android-rea.md root section, and give the template's root exec a `nsenter -t 1 -m` fallback when a game path reads empty (append `2>/dev/null` so su wrappers that merge stderr do not look like data)"
+      ],
+      "resolution_note": "",
+      "resolved_on": null
+    },
+    {
+      "id": "EXP-002",
+      "tag": "vision-thresholds",
+      "count": 1,
+      "summary": "The fixed luminance board detector (frame lum<75, tile >105) read a 3x3 board as 4x4 and a 5x5 as 6x6 on maroon/purple pages on a 20:9 phone; each patch fixed one theme and broke on the next",
+      "proposed_target": "templates/rust-android-driver/src/vision.rs",
+      "status": "open",
+      "first_seen": "2026-12-07",
+      "last_seen": "2026-12-07",
+      "seen_in": [
+        "fillwords-phone-bringup-measured-vision"
+      ],
+      "notes": [
+        "proposal: Port the measured grid detector (edge-sampled page colour, frame mode and spread, per-axis fit tied by square tiles, bottom-anchored rows, \"not confident\" result) into the driver template as a generic `measure_grid`"
+      ],
+      "resolution_note": "",
+      "resolved_on": null
+    },
+    {
+      "id": "EXP-003",
+      "tag": "grid-size-range",
+      "count": 1,
+      "summary": "Vision assumed square grids no larger than about 6x6; the level data has 6x7 and 7x8 boards and goes up to 8x8",
+      "proposed_target": "protocols/solver.md",
+      "status": "applied",
+      "first_seen": "2026-12-07",
+      "last_seen": "2026-12-07",
+      "seen_in": [
+        "fillwords-phone-bringup-measured-vision"
+      ],
+      "notes": [
+        "proposal: Check the level data for the real size range before designing vision (done in solver.md \"Measure, don't assume\")"
+      ],
+      "resolution_note": "solver.md 'Measure, don't assume': read level data for the size range; non-square grids",
+      "resolved_on": "2026-12-07"
+    },
+    {
+      "id": "EXP-004",
+      "tag": "vision-harness",
+      "count": 1,
+      "summary": "No test of vision across phone widths and aspect ratios, or on boards bigger than the captured ones; 7x7+ letter reading was broken (8/12 px minimum margins, C/O blur at 540 px) before the game reached those levels",
+      "proposed_target": "protocols/solver.md",
+      "status": "applied",
+      "first_seen": "2026-12-07",
+      "last_seen": "2026-12-07",
+      "seen_in": [
+        "fillwords-phone-bringup-measured-vision"
+      ],
+      "notes": [
+        "proposal: Multi-width × aspect harness plus synthetic larger/non-square boards from unsolved captures (done in solver.md \"Vision test harness\")"
+      ],
+      "resolution_note": "solver.md 'Vision test harness': 720/1080/1440 x 16:9/18:9/20:9, synthetic larger/non-square boards from unsolved captures",
+      "resolved_on": "2026-12-07"
+    },
+    {
+      "id": "EXP-005",
+      "tag": "ad-handling",
+      "count": 1,
+      "summary": "Ad handling waited 30+ s although the skip appears at about 5 s. A spot tapped twice was blocked for the whole ad, so the next carousel ad's skip (same place) was never tapped, and big banner text matched the skip glyph. The template ad.rs has none of these fixes",
+      "proposed_target": "templates/rust-android-driver/src/ad.rs",
+      "status": "open",
+      "first_seen": "2026-12-07",
+      "last_seen": "2026-12-07",
+      "seen_in": [
+        "fillwords-phone-bringup-measured-vision"
+      ],
+      "notes": [
+        "proposal: Template ad.rs: Back escalation after a dead control or about 20 s, dead spots that expire after about 4 s, skip glyph only inside the screen edge and on a uniform patch"
+      ],
+      "resolution_note": "",
+      "resolved_on": null
+    },
+    {
+      "id": "EXP-006",
+      "tag": "purchase-guard",
+      "count": 1,
+      "summary": "The bot tapped a $2.99 starter-pack price button and opened Google Play billing, then looped on it",
+      "proposed_target": "templates/rust-android-driver/src/ad.rs",
+      "status": "open",
+      "first_seen": "2026-12-07",
+      "last_seen": "2026-12-07",
+      "seen_in": [
+        "fillwords-phone-bringup-measured-vision"
+      ],
+      "notes": [
+        "proposal: Template: classify billing activities as hostile (Back, never tap, record the opening spot, replace later taps near it with Back) and prefer a popup's shape-detected close X over its price button"
+      ],
+      "resolution_note": "",
+      "resolved_on": null
+    },
+    {
+      "id": "EXP-007",
+      "tag": "self-diagnosis",
+      "count": 1,
+      "summary": "Ad escalations saved no frame, so the first ad failures could not be diagnosed from the run",
+      "proposed_target": "protocols/solver.md",
+      "status": "applied",
+      "first_seen": "2026-12-07",
+      "last_seen": "2026-12-07",
+      "seen_in": [
+        "fillwords-phone-bringup-measured-vision"
+      ],
+      "notes": [
+        "proposal: Save a frame at the first escalation of any recovery path (done in solver.md ads bullet)"
+      ],
+      "resolution_note": "solver.md ads bullet: save the frame at the first escalation",
+      "resolved_on": "2026-12-07"
+    },
+    {
+      "id": "EXP-008",
+      "tag": "ci-debug-timing",
+      "count": 1,
+      "summary": "A `took < 2s` assertion passed locally in release but failed the release workflow, which runs `cargo test` in debug; the beta.6 tag had to be moved",
+      "proposed_target": "protocols/validation.md",
+      "status": "open",
+      "first_seen": "2026-12-07",
+      "last_seen": "2026-12-07",
+      "seen_in": [
+        "fillwords-phone-bringup-measured-vision"
+      ],
+      "notes": [
+        "proposal: validation.md: tests run in debug on CI, so performance assertions must be release-only (`cfg!(debug_assertions)`) or have debug-sized budgets; run `cargo test --locked` in debug locally before tagging"
+      ],
+      "resolution_note": "",
+      "resolved_on": null
+    },
+    {
+      "id": "EXP-009",
+      "tag": "windows-host",
+      "count": 1,
+      "summary": "PowerShell 5.1: a commit message with quotes broke `git commit -m`, and the chained command still pushed a release tag on the previous commit. `Get-Content -Raw | Set-Content -Encoding utf8` turned UTF-8 source into mojibake and added a BOM",
+      "proposed_target": "protocols/windows-host.md",
+      "status": "open",
+      "first_seen": "2026-12-07",
+      "last_seen": "2026-12-07",
+      "seen_in": [
+        "fillwords-phone-bringup-measured-vision"
+      ],
+      "notes": [
+        "proposal: windows-host.md: commit messages via `git commit -F <file>`; guard each chained release step with `if ($?)`; never rewrite source with Get-Content/Set-Content (use the Edit tool or [IO.File] with UTF8Encoding($false))"
+      ],
+      "resolution_note": "",
+      "resolved_on": null
+    }
+  ],
   "archived_items": [],
-  "sessions": []
+  "sessions": [
+    {
+      "date": "2026-12-07",
+      "slug": "fillwords-phone-bringup-measured-vision",
+      "bot": "Fillwords",
+      "stack": "Rust (fillwords-core/fillwords-bot), Android via Orbit manager and windows-adb; rooted KernelSU phone + MuMu",
+      "mode": "Repair / Stabilization",
+      "status": "imported",
+      "summary": "Real-phone bring-up fixed root data access, game auto-launch, purchase taps, slow ads, and replaced fixed-threshold board vision with measured detection (non-square 6x7/7x8 boards); beta.4-beta.8.",
+      "entry_path": "experience/entries/2026-12-07-fillwords-phone-bringup-measured-vision.md",
+      "item_ids": [
+        "EXP-001",
+        "EXP-002",
+        "EXP-003",
+        "EXP-004",
+        "EXP-005",
+        "EXP-006",
+        "EXP-007",
+        "EXP-008",
+        "EXP-009"
+      ]
+    }
+  ]
 }
