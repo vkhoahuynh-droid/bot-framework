@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Coinbase-style dark palette. MainActivity mirrors these values in its Palette object. -->
+<resources>
+    <color name="canvas">#0A0B0D</color>
+    <color name="card">#141519</color>
+    <color name="card_border">#262930</color>
+    <color name="brand">#0052FF</color>
+    <color name="text_primary">#FFFFFF</color>
+    <color name="text_secondary">#8A919E</color>
+    <color name="text_hint">#6E7582</color>
+</resources>

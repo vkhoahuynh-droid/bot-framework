@@ -4,9 +4,12 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -16,6 +19,7 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -26,6 +30,7 @@ import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.botframework.manager.R
 import com.botframework.manager.backend.ShizukuShell
 import com.botframework.manager.backend.ShizukuState
 import com.botframework.manager.core.BackendPreference
@@ -75,20 +80,38 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         host = Host.get(this@MainActivity)
-        val root = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
-        val bar = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(8), dp(8), 0) }
-        for (t in Tab.entries) {
+        val root = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Palette.CANVAS)
+        }
+        // Android 15 draws apps edge to edge; keep the header and the keyboard clear of the bars.
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            if (Build.VERSION.SDK_INT >= 30) {
+                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                val ime = insets.getInsets(WindowInsets.Type.ime())
+                v.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+            } else {
+                @Suppress("DEPRECATION")
+                v.setPadding(insets.systemWindowInsetLeft, insets.systemWindowInsetTop, insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
+            }
+            insets
+        }
+        root.addView(header())
+        root.addView(View(this@MainActivity).apply { setBackgroundColor(Palette.BORDER) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)))
+        val bar = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(16), dp(12), dp(16), dp(4)) }
+        for ((i, t) in Tab.entries.withIndex()) {
             val b = Button(this@MainActivity).apply {
                 text = t.title
-                isAllCaps = false
                 setOnClickListener { tab = t; render() }
             }
             tabButtons[t] = b
-            bar.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            bar.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (i > 0) marginStart = dp(8)
+            })
         }
         root.addView(bar)
-        scroll = ScrollView(this@MainActivity)
-        content = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(8), dp(12), dp(24)) }
+        scroll = ScrollView(this@MainActivity).apply { isVerticalScrollBarEnabled = false }
+        content = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(8), dp(16), dp(24)) }
         scroll.addView(content)
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
@@ -122,7 +145,7 @@ class MainActivity : Activity() {
     }
 
     private fun render() {
-        for ((t, b) in tabButtons) b.isEnabled = t != tab
+        for ((t, b) in tabButtons) style(b, if (t == tab) Kind.PRIMARY else Kind.TAB)
         content.removeAllViews()
         when (tab) {
             Tab.DASHBOARD -> dashboard()
@@ -136,7 +159,7 @@ class MainActivity : Activity() {
     private fun dashboard() {
         val cfg = host.config()
         card {
-            heading("Bot Manager $MANAGER_VERSION")
+            heading("Backends")
             val rootText = when {
                 !host.rootProbed -> "not checked yet"
                 host.lastRootProbe != null -> "available (${host.lastRootProbe})"
@@ -157,7 +180,7 @@ class MainActivity : Activity() {
             label("Backend preference: ${cfg.backend.id}" + (cfg.suPath?.let { ", su override $it" } ?: ""))
             row(
                 button("Check root & Shizuku") { BotService.task(this@MainActivity, BotService.TASK_PROBE) },
-                if (sz == ShizukuState.NO_PERMISSION) button("Grant Shizuku permission") {
+                if (sz == ShizukuState.NO_PERMISSION) button("Grant Shizuku permission", Kind.PRIMARY) {
                     runCatching { Shizuku.requestPermission(ShizukuShell.PERMISSION_REQUEST) }.onFailure { toast("Shizuku: ${it.message}") }
                 } else null,
             )
@@ -171,19 +194,19 @@ class MainActivity : Activity() {
             )
             row(
                 button("Sync all") { BotService.task(this@MainActivity, BotService.TASK_SYNC) },
-                button("Run all now") { BotService.task(this@MainActivity, BotService.TASK_RUN) },
-                button("Stop") { BotService.action(this@MainActivity, BotService.ACTION_STOP) },
+                button("Run all now", Kind.PRIMARY) { BotService.task(this@MainActivity, BotService.TASK_RUN) },
+                button("Stop", Kind.DANGER) { BotService.action(this@MainActivity, BotService.ACTION_STOP) },
             )
             row(
                 if (host.scheduleEnabled) button("Scheduler off") { BotService.action(this@MainActivity, BotService.ACTION_SCHEDULE_OFF); render() }
-                else button("Scheduler on") { BotService.action(this@MainActivity, BotService.ACTION_SCHEDULE_ON); render() },
+                else button("Scheduler on", Kind.PRIMARY) { BotService.action(this@MainActivity, BotService.ACTION_SCHEDULE_ON); render() },
             )
             val mgr = runCatching { host.manager(cfg) }.getOrNull()
             val pendingTriage = mgr?.let { runCatching { it.triage.pendingCount() }.getOrDefault(0) } ?: 0
             label("Fix loop: ${if (cfg.fixLoop.enabled) "on" else "off"}; $pendingTriage run(s) waiting for triage" +
                 if (!host.secrets.hasToken()) " (no GitHub token saved)" else "")
             row(
-                button("Report now") { BotService.task(this@MainActivity, BotService.TASK_REPORT) }.also { it.isEnabled = cfg.fixLoop.enabled },
+                button("Report now", Kind.PRIMARY) { BotService.task(this@MainActivity, BotService.TASK_REPORT) }.also { it.isEnabled = cfg.fixLoop.enabled },
                 button("Dry run") { BotService.task(this@MainActivity, BotService.TASK_DRY_RUN) },
             )
         }
@@ -211,8 +234,8 @@ class MainActivity : Activity() {
         }
         row(
             button("Sync") { BotService.task(this@MainActivity, BotService.TASK_SYNC, b.name) }.also { it.isEnabled = b.source == "release" },
-            button("Run") { BotService.task(this@MainActivity, BotService.TASK_RUN, b.name) },
-            button("Stop") { BotService.action(this@MainActivity, BotService.ACTION_STOP) },
+            button("Run", Kind.PRIMARY) { BotService.task(this@MainActivity, BotService.TASK_RUN, b.name) },
+            button("Stop", Kind.DANGER) { BotService.action(this@MainActivity, BotService.ACTION_STOP) },
         )
         row(
             button("Rollback") {
@@ -255,11 +278,17 @@ class MainActivity : Activity() {
                 text = if (lines.isEmpty()) "Nothing yet." else lines.joinToString("\n")
                 typeface = Typeface.MONOSPACE
                 textSize = 11f
+                setTextColor(Palette.LOG_TEXT)
+                setLineSpacing(0f, 1.15f)
                 setTextIsSelectable(true)
             }
-            val hs = HorizontalScrollView(this@MainActivity)
+            val hs = HorizontalScrollView(this@MainActivity).apply {
+                isHorizontalScrollBarEnabled = false
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = rounded(Palette.LOG_SURFACE, dp(10), Palette.BORDER)
+            }
             hs.addView(tv)
-            addToCard(hs)
+            addToCard(hs, topMargin = dp(6))
         }
         scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
     }
@@ -274,14 +303,14 @@ class MainActivity : Activity() {
             label("Fine-grained token: Contents read + Issues write on the bot repos, Contents write on the diagnostics repo only.", small = true)
             val tokenField = field("", "github_pat_…", password = true)
             row(
-                button("Save token") {
+                button("Save token", Kind.PRIMARY) {
                     val t = tokenField.text.toString()
                     tokenField.setText("")
                     if (t.isBlank()) toast("Enter a token first") else {
                         host.secrets.setToken(t); toast("Token saved"); render()
                     }
                 },
-                button("Clear token") { host.secrets.clear(); toast("Token cleared"); render() },
+                button("Clear token", Kind.DANGER) { host.secrets.clear(); toast("Token cleared"); render() },
             )
         }
 
@@ -296,7 +325,9 @@ class MainActivity : Activity() {
             label("Backend", small = true)
             val backend = RadioGroup(this@MainActivity).apply { orientation = RadioGroup.HORIZONTAL }
             val ids = BackendPreference.entries.associateWith { View.generateViewId() }
-            for ((p, id) in ids) backend.addView(RadioButton(this@MainActivity).apply { this.id = id; text = p.id })
+            for ((p, id) in ids) backend.addView(RadioButton(this@MainActivity).apply {
+                this.id = id; text = p.id; setTextColor(Palette.TEXT); buttonTintList = toggleTint(); setPadding(dp(4), 0, dp(16), 0)
+            })
             backend.check(ids.getValue(cfg.backend))
             addToCard(backend)
             label("su path override (tried first; MuMu: /system/xbin/mu_bak)", small = true)
@@ -312,7 +343,7 @@ class MainActivity : Activity() {
             label("Diagnostics repo (private; holds the bundle draft release)", small = true)
             val diag = field(cfg.fixLoop.diagnosticsRepo ?: "", "owner/bot-diagnostics")
 
-            row(button("Save settings") {
+            row(button("Save settings", Kind.PRIMARY) {
                 val parsed = parseBots(botsField.text.toString(), cfg) ?: return@button
                 val chosen = ids.entries.firstOrNull { it.value == backend.checkedRadioButtonId }?.key ?: cfg.backend
                 val next = cfg.copy(
@@ -335,7 +366,7 @@ class MainActivity : Activity() {
             heading("Advanced (config.json)")
             label("Full configuration, including persistent_data_dir (Fillwords: --level-pack-dir), health_check and fix_loop keys. Unknown keys are refused.", small = true)
             val json = field(host.configText(), "", multiline = true, mono = true)
-            row(button("Save JSON") {
+            row(button("Save JSON", Kind.PRIMARY) {
                 val errors = host.saveConfig(json.text.toString())
                 if (errors.isEmpty()) {
                     toast("Saved"); render()
@@ -375,59 +406,142 @@ class MainActivity : Activity() {
 
     private var currentCard: LinearLayout? = null
 
+    private fun header() = LinearLayout(this@MainActivity).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(20), dp(14), dp(20), dp(14))
+        setBackgroundColor(Palette.CANVAS)
+        addView(View(this@MainActivity).apply { background = rounded(Palette.BRAND, dp(6)) }, LinearLayout.LayoutParams(dp(12), dp(12)).apply {
+            marginEnd = dp(10)
+        })
+        addView(TextView(this@MainActivity).apply {
+            text = getString(R.string.app_name)
+            textSize = 20f
+            setTextColor(Palette.TEXT)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        addView(TextView(this@MainActivity).apply {
+            text = "v$MANAGER_VERSION"
+            textSize = 12f
+            setTextColor(Palette.TEXT_2)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = rounded(Palette.SURFACE, dp(100), Palette.SURFACE_BORDER)
+        })
+    }
+
     private fun card(build: LinearLayout.() -> Unit) {
         val c = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat()
-                setColor(Color.argb(18, 0, 0, 0))
-            }
+            setPadding(dp(16), dp(14), dp(16), dp(16))
+            background = rounded(Palette.CARD, dp(14), Palette.BORDER)
         }
         currentCard = c
         c.build()
         currentCard = null
         content.addView(c, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = dp(10)
+            topMargin = dp(6)
+            bottomMargin = dp(6)
         })
     }
 
-    private fun addToCard(v: View) {
-        (currentCard ?: content).addView(v)
+    private fun addToCard(v: View, topMargin: Int = 0) {
+        (currentCard ?: content).addView(v, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            this.topMargin = topMargin
+        })
     }
 
-    private fun heading(s: String) = addToCard(TextView(this@MainActivity).apply {
-        text = s; textSize = 17f; setTypeface(typeface, Typeface.BOLD); setPadding(0, dp(4), 0, dp(4))
-    })
+    /** Card title; later headings in the same card start a new section with more space above. */
+    private fun heading(s: String) {
+        val first = (currentCard?.childCount ?: 0) == 0
+        addToCard(TextView(this@MainActivity).apply {
+            text = s
+            textSize = 17f
+            setTextColor(Palette.TEXT)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setPadding(0, 0, 0, dp(6))
+        }, topMargin = if (first) 0 else dp(18))
+    }
 
     private fun label(s: String, small: Boolean = false) = addToCard(TextView(this@MainActivity).apply {
-        text = s; textSize = if (small) 12f else 14f; setPadding(0, dp(2), 0, dp(2))
+        text = s
+        textSize = if (small) 12f else 14f
+        setTextColor(if (small) Palette.TEXT_2 else Palette.TEXT)
+        setLineSpacing(0f, 1.1f)
+        setPadding(0, dp(3), 0, dp(3))
     })
 
+    /** A tinted status pill (name) followed by its value. */
     private fun badgeLine(name: String, value: String, color: Int) {
-        val line = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(2), 0, dp(2)) }
+        val line = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(4), 0, dp(4)) }
+        val neutral = color == NEUTRAL
         line.addView(TextView(this@MainActivity).apply {
             text = name
             textSize = 12f
-            setTextColor(Color.WHITE)
-            setPadding(dp(8), dp(2), dp(8), dp(2))
-            background = GradientDrawable().apply { cornerRadius = dp(8).toFloat(); setColor(color) }
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(if (neutral) Palette.TEXT_2 else color)
+            setPadding(dp(10), dp(3), dp(10), dp(3))
+            background = if (neutral) rounded(Palette.SURFACE, dp(100), Palette.SURFACE_BORDER)
+            else rounded(Color.argb(0x2E, Color.red(color), Color.green(color), Color.blue(color)), dp(100))
         })
-        line.addView(TextView(this@MainActivity).apply { text = "  $value"; textSize = 14f })
+        line.addView(TextView(this@MainActivity).apply {
+            text = value
+            textSize = 14f
+            setTextColor(Palette.TEXT)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(10) })
         addToCard(line)
     }
 
-    private fun button(label: String, onClick: () -> Unit) = Button(this@MainActivity).apply {
+    private enum class Kind { PRIMARY, SECONDARY, DANGER, TAB }
+
+    private fun button(label: String, kind: Kind = Kind.SECONDARY, onClick: () -> Unit) = Button(this@MainActivity).apply {
         text = label
-        isAllCaps = false
         setOnClickListener { onClick() }
+        style(this, kind)
+    }
+
+    /** Pill-shaped button; disabled buttons dim through state lists, so `isEnabled` alone is enough. */
+    private fun style(b: Button, kind: Kind) {
+        val (fill, stroke, textColor) = when (kind) {
+            Kind.PRIMARY -> Triple(Palette.BRAND, null, Palette.TEXT)
+            Kind.DANGER -> Triple(Palette.DANGER, null, Palette.TEXT)
+            Kind.SECONDARY -> Triple(Palette.SURFACE, Palette.SURFACE_BORDER, Palette.TEXT)
+            Kind.TAB -> Triple(Palette.SURFACE, Palette.SURFACE_BORDER, Palette.TEXT_2)
+        }
+        val disabled = intArrayOf(-android.R.attr.state_enabled)
+        val shape = GradientDrawable().apply {
+            cornerRadius = dp(100).toFloat()
+            setColor(ColorStateList(arrayOf(disabled, intArrayOf()), intArrayOf(Palette.DISABLED, fill)))
+            if (stroke != null) setStroke(dp(1), ColorStateList(arrayOf(disabled, intArrayOf()), intArrayOf(Palette.DISABLED, stroke)))
+        }
+        b.background = RippleDrawable(ColorStateList.valueOf(Color.argb(0x40, 255, 255, 255)), shape, null)
+        b.setTextColor(ColorStateList(arrayOf(disabled, intArrayOf()), intArrayOf(Palette.TEXT_DISABLED, textColor)))
+        b.isAllCaps = false
+        b.textSize = 14f
+        b.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        b.stateListAnimator = null
+        b.minWidth = 0; b.minimumWidth = 0
+        b.minHeight = dp(42); b.minimumHeight = dp(42)
+        b.setPadding(dp(12), dp(8), dp(12), dp(8))
     }
 
     private fun row(vararg views: View?) {
         val r = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-        for (v in views.filterNotNull()) r.addView(v, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        addToCard(r)
+        for ((i, v) in views.filterNotNull().withIndex()) r.addView(v, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            if (i > 0) marginStart = dp(8)
+        })
+        addToCard(r, topMargin = dp(10))
     }
+
+    private fun rounded(fill: Int, radius: Int, stroke: Int? = null) = GradientDrawable().apply {
+        cornerRadius = radius.toFloat()
+        setColor(fill)
+        if (stroke != null) setStroke(dp(1), stroke)
+    }
+
+    private fun toggleTint() = ColorStateList(
+        arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+        intArrayOf(Palette.BRAND, Palette.HINT),
+    )
 
     private fun field(value: String, hint: String, password: Boolean = false, multiline: Boolean = false, number: Boolean = false, mono: Boolean = false): EditText {
         val e = EditText(this@MainActivity).apply {
@@ -447,14 +561,23 @@ class MainActivity : Activity() {
             if (mono) {
                 typeface = Typeface.MONOSPACE; textSize = 12f
             }
+            setTextColor(Palette.TEXT)
+            setHintTextColor(Palette.HINT)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused), rounded(Palette.SURFACE, dp(10), Palette.BRAND))
+                addState(intArrayOf(), rounded(Palette.SURFACE, dp(10), Palette.SURFACE_BORDER))
+            }
         }
-        addToCard(e)
+        addToCard(e, topMargin = dp(4))
         return e
     }
 
     private fun check(label: String, checked: Boolean): CheckBox {
-        val c = CheckBox(this@MainActivity).apply { text = label; isChecked = checked }
-        addToCard(c)
+        val c = CheckBox(this@MainActivity).apply {
+            text = label; isChecked = checked; setTextColor(Palette.TEXT); buttonTintList = toggleTint()
+        }
+        addToCard(c, topMargin = dp(6))
         return c
     }
 
@@ -476,10 +599,28 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
+    /** Coinbase-style dark palette (see res/values/colors.xml). */
+    private object Palette {
+        val CANVAS = Color.parseColor("#0A0B0D")
+        val CARD = Color.parseColor("#141519")
+        val BORDER = Color.parseColor("#262930")
+        val BRAND = Color.parseColor("#0052FF")
+        val SURFACE = Color.parseColor("#1E2025")
+        val SURFACE_BORDER = Color.parseColor("#2F333D")
+        val DANGER = Color.parseColor("#CF202F")
+        val TEXT = Color.parseColor("#FFFFFF")
+        val TEXT_2 = Color.parseColor("#8A919E")
+        val HINT = Color.parseColor("#6E7582")
+        val LOG_TEXT = Color.parseColor("#C9D1D9")
+        val LOG_SURFACE = Color.parseColor("#0F1115")
+        val DISABLED = Color.parseColor("#17191D")
+        val TEXT_DISABLED = Color.parseColor("#4A4F59")
+    }
+
     private companion object {
-        val GOOD = Color.rgb(46, 125, 50)
-        val WARN = Color.rgb(239, 108, 0)
-        val BAD = Color.rgb(198, 40, 40)
-        val NEUTRAL = Color.rgb(97, 97, 97)
+        val GOOD = Color.parseColor("#05B169")
+        val WARN = Color.parseColor("#F7931A")
+        val BAD = Color.parseColor("#CF202F")
+        val NEUTRAL = Color.parseColor("#8A919E")
     }
 }
