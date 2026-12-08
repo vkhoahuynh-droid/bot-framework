@@ -337,6 +337,16 @@ pub mod fake {
             &self.path
         }
     }
+
+    /// Shared, so a test can read the calls of the adb a `Manager` owns.
+    impl Adb for std::sync::Arc<FakeAdb> {
+        fn run(&self, args: &[String], timeout: Duration) -> std::io::Result<CmdOutput> {
+            self.as_ref().run(args, timeout)
+        }
+        fn path(&self) -> &Path {
+            self.as_ref().path()
+        }
+    }
 }
 
 #[cfg(test)]

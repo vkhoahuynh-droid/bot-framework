@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Bot Manager</title>
+<style nonce="{{NONCE}}">
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f9; --card: #ffffff; --fg: #1d2330; --muted: #667085; --line: #e3e6eb;
+  --accent: #2f6fde; --ok: #1f8a4c; --warn: #b26b00; --bad: #c2372b; --chip: #eef1f5;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12151b; --card: #1b2029; --fg: #e6e9ef; --muted: #98a2b3; --line: #2b313c;
+    --accent: #6ea0ff; --ok: #4cc27f; --warn: #e5a54b; --bad: #ff7a6e; --chip: #262c37;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+header { position: sticky; top: 0; z-index: 2; background: var(--card);
+  border-bottom: 1px solid var(--line); padding: 10px 16px;
+  display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+header h1 { font-size: 17px; margin: 0 12px 0 0; }
+main { max-width: 1200px; margin: 0 auto; padding: 16px; }
+h2 { font-size: 15px; margin: 22px 0 10px; color: var(--muted);
+  text-transform: uppercase; letter-spacing: .04em; }
+.grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+.card h3 { margin: 0 0 8px; font-size: 16px; display: flex; gap: 8px; align-items: center;
+  flex-wrap: wrap; }
+.muted { color: var(--muted); }
+.chip { display: inline-block; padding: 1px 8px; border-radius: 999px; background: var(--chip);
+  font-size: 12px; }
+.chip.ok { color: var(--ok); } .chip.warn { color: var(--warn); } .chip.bad { color: var(--bad); }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0; }
+.bar { height: 8px; border-radius: 4px; background: var(--chip); overflow: hidden; flex: 1;
+  min-width: 120px; }
+.bar > div { height: 100%; background: var(--accent); width: 0; }
+button { font: inherit; border: 1px solid var(--line); background: var(--chip); color: var(--fg);
+  border-radius: 7px; padding: 4px 10px; cursor: pointer; }
+button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+input, select { font: inherit; color: var(--fg); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
+input[type=number] { width: 64px; }
+input.wide { width: 150px; }
+label.sw { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+fieldset { border: 1px solid var(--line); border-radius: 8px; margin: 8px 0 0; padding: 8px 10px; }
+legend { color: var(--muted); padding: 0 4px; }
+.days label { margin-right: 6px; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line);
+  vertical-align: top; }
+th { color: var(--muted); font-weight: 600; }
+.msg { min-height: 1.4em; font-size: 13px; }
+.msg.err { color: var(--bad); } .msg.ok { color: var(--ok); }
+.paused { color: var(--warn); font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Bot Manager</h1>
+  <label class="sw"><input type="checkbox" id="pause"> Pause all</label>
+  <span id="pausedNote" class="paused"></span>
+  <span id="clock" class="muted"></span>
+  <span id="daemonNote" class="muted"></span>
+</header>
+<main>
+  <div id="globalMsg" class="msg"></div>
+  <h2>Bots</h2>
+  <div id="bots" class="grid"></div>
+  <h2>Phones</h2>
+  <div id="devices" class="grid"></div>
+</main>
+<script nonce="{{NONCE}}">
+"use strict";
+const TOKEN = "{{TOKEN}}";
+const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+const forms = {};   // bot name -> {cfg: string, dirty: bool, node}
+let state = null;
+
+function el(tag, props, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k === "on") { for (const [ev, f] of Object.entries(v)) n.addEventListener(ev, f); }
+    else if (k === "cls") n.className = v;
+    else n[k] = v;
+  }
+  for (const k of kids.flat()) {
+    if (k === null || k === undefined || k === false) continue;
+    n.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  }
+  return n;
+}
+
+async function post(path, body) {
+  const r = await fetch(path, {
+    method: "POST", cache: "no-store", credentials: "same-origin",
+    headers: { "Content-Type": "application/json", "X-Dashboard-Token": TOKEN },
+    body: JSON.stringify(body || {}),
+  });
+  let j = {};
+  try { j = await r.json(); } catch (_) { /* empty body */ }
+  if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+  return j;
+}
+
+function say(node, text, ok) {
+  node.textContent = text;
+  node.className = "msg " + (ok ? "ok" : "err");
+}
+
+function range(v) {
+  if (Array.isArray(v)) return v;
+  return [v, v];
+}
+
+function rangeInputs(name, v, min, max) {
+  const [a, b] = range(v === undefined ? 0 : v);
+  return el("span", {},
+    el("input", { type: "number", name: name + "_min", value: a, min, max }), " – ",
+    el("input", { type: "number", name: name + "_max", value: b, min, max }));
+}
+
+function readRange(f, name) {
+  const a = Number(f.elements[name + "_min"].value);
+  const b = Number(f.elements[name + "_max"].value);
+  return a === b ? a : [a, b];
+}
+
+function settingsForm(bot) {
+  const d = bot.daily;
+  const msg = el("div", { cls: "msg" });
+  const f = el("form", { on: { input: () => { forms[bot.name].dirty = true; } } });
+  f.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const days = DAYS.filter((x) => f.elements["day_" + x].checked);
+    const body = {
+      windows: f.elements.windows.value.split(",").map((s) => s.trim()).filter(Boolean),
+      days,
+      levels: readRange(f, "levels"),
+      sessions: readRange(f, "sessions"),
+      rest_days_per_week: readRange(f, "rest"),
+      min_gap_minutes: Number(f.elements.gap.value),
+      min_battery: Number(f.elements.battery.value),
+      defer_if_in_use: f.elements.defer.checked,
+    };
+    try {
+      await post("/api/bots/" + bot.name + "/settings", body);
+      forms[bot.name].dirty = false;
+      say(msg, "Saved.", true);
+      refresh();
+    } catch (err) { say(msg, err.message, false); }
+  });
+  f.append(
+    el("fieldset", {}, el("legend", {}, "Schedule"),
+      el("div", { cls: "row" }, "Windows ",
+        el("input", { name: "windows", cls: "wide", value: (bot.windows || []).join(", "),
+          title: "HH:MM-HH:MM, comma separated" })),
+      el("div", { cls: "row days" }, DAYS.map((x) =>
+        el("label", {}, el("input", { type: "checkbox", name: "day_" + x,
+          checked: d.days.includes(x) }), " " + x))),
+      el("div", { cls: "row" }, "Levels/day ", rangeInputs("levels", d.levels, 1)),
+      el("div", { cls: "row" }, "Sessions/day ", rangeInputs("sessions", d.sessions, 1)),
+      el("div", { cls: "row" }, "Rest days/week ", rangeInputs("rest", d.rest_days_per_week, 0, 7)),
+      el("div", { cls: "row" }, "Min gap (min) ",
+        el("input", { type: "number", name: "gap", value: d.min_gap_minutes, min: 1, max: 1440 }),
+        " Min battery % ",
+        el("input", { type: "number", name: "battery", value: d.min_battery, min: 0, max: 100 })),
+      el("div", { cls: "row" }, el("label", { cls: "sw" },
+        el("input", { type: "checkbox", name: "defer", checked: d.defer_if_in_use }),
+        "Wait while the phone is in use")),
+      el("div", { cls: "row" }, el("button", { type: "submit", cls: "primary" }, "Save settings"))),
+    msg);
+  return f;
+}
+
+function botCard(bot) {
+  const msg = el("div", { cls: "msg" });
+  const act = async (path, body, okText) => {
+    try { const j = await post("/api/bots/" + bot.name + path, body); say(msg, okText(j), true); refresh(); }
+    catch (err) { say(msg, err.message, false); }
+  };
+  const today = bot.today || {};
+  const pct = today.target ? Math.min(100, Math.round(100 * today.done / today.target)) : 0;
+  const head = el("h3", {}, bot.name,
+    bot.enabled ? null : el("span", { cls: "chip bad" }, "bot disabled"));
+  const card = el("div", { cls: "card" }, head);
+  if (bot.daily) {
+    const sw = el("input", { type: "checkbox", checked: bot.daily.enabled,
+      on: { change: (e) => act("/toggle", { enabled: e.target.checked },
+        (j) => "Daily " + (j.enabled ? "on" : "off") + ".") } });
+    head.append(el("label", { cls: "sw chip" }, sw, "daily"));
+    card.append(
+      el("div", { cls: "row" }, "Today ",
+        el("div", { cls: "bar" }, el("div", {})),
+        `${today.done} / ${today.target === null ? "–" : today.target} levels`),
+      el("div", { cls: "row muted" }, bot.next
+        ? `Next: ${bot.next.start_local} on ${bot.next.device} (up to ${bot.next.max_levels} levels)`
+        : "No pending session today"));
+    card.querySelector(".bar > div").style.width = pct + "%";
+  } else {
+    card.append(el("div", { cls: "row muted" },
+      `No daily quota (windows: ${(bot.windows || []).join(", ") || "none"}); today ${today.done} levels`));
+  }
+  const devSel = el("select", {}, el("option", { value: "" }, "any free phone"),
+    (bot.run_devices || []).map((s) => el("option", { value: s }, s)));
+  card.append(el("div", { cls: "row" },
+    el("button", { on: { click: () => act("/run-now", { device: devSel.value || null },
+      (j) => j.queued ? "Queued." : `Started on ${j.device}.`) } }, "Run now"), devSel));
+  if (bot.daily) {
+    const dateIn = el("input", { type: "date" });
+    card.append(el("div", { cls: "row" },
+      el("button", { on: { click: () => act("/skip-today", {}, (j) => `Skipping ${j.date}.`) } },
+        "Skip today"),
+      dateIn,
+      el("button", { on: { click: () => act("/skip-date", { date: dateIn.value },
+        (j) => `Skipping ${j.date}.`) } }, "Skip date")));
+    if (bot.skip_dates.length) {
+      card.append(el("div", { cls: "row" }, el("span", { cls: "muted" }, "Skipped: "),
+        bot.skip_dates.map((d) => el("span", { cls: "chip" }, d + " ",
+          el("button", { title: "Remove", on: { click: () => act("/skip-date",
+            { date: d, remove: true }, () => `Removed ${d}.`) } }, "×")))));
+    }
+    const key = JSON.stringify([bot.windows, bot.daily]);
+    let fs = forms[bot.name];
+    if (!fs || (!fs.dirty && fs.cfg !== key)) {
+      fs = forms[bot.name] = { cfg: key, dirty: false, node: settingsForm(bot) };
+    }
+    card.append(fs.node);
+  }
+  card.append(msg);
+  return card;
+}
+
+function reasonChip(reason) {
+  if (!reason) return null;
+  const bad = ["device_locked", "low_battery", "missed"].includes(reason);
+  return el("span", { cls: "chip " + (bad ? "bad" : "warn") }, reason.replace(/_/g, " "));
+}
+
+function deviceCard(dev) {
+  const card = el("div", { cls: "card" }, el("h3", {}, dev.serial,
+    el("span", { cls: "chip" }, dev.kind),
+    el("span", { cls: "chip " + (dev.online ? "ok" : "bad") }, dev.online ? "online" : "offline"),
+    dev.busy ? el("span", { cls: "chip warn" }, "running " + (dev.running_bot || "")) : null));
+  if (!dev.daily_supported) {
+    card.append(el("div", { cls: "muted" }, "Daily quotas are Android only; window schedules still run."));
+    return card;
+  }
+  const tl = dev.timeline;
+  if (tl.bots.length) {
+    card.append(el("div", { cls: "row" }, tl.bots.map((b) => el("span", { cls: "chip" },
+      `${b.bot}: ${b.done}/${b.target === null ? "–" : b.target} `, reasonChip(b.skip)))));
+  }
+  if (!tl.sessions.length) {
+    card.append(el("div", { cls: "muted" }, tl.planned ? "No sessions today." : "No plan today."));
+  } else {
+    card.append(el("table", {},
+      el("thead", {}, el("tr", {}, ["Time", "Bot", "Levels", "Status", "Note"].map((h) => el("th", {}, h)))),
+      el("tbody", {}, tl.sessions.map((s) => el("tr", {},
+        el("td", {}, (s.start_local || "").slice(11, 16)),
+        el("td", {}, s.bot),
+        el("td", {}, s.status === "pending" ? `≤ ${s.max_levels}` : `share ${s.share}`),
+        el("td", {}, s.status === "dropped" ? reasonChip(s.dropped_reason)
+          : el("span", { cls: "chip " + (s.status === "started" ? "ok" : "") },
+            s.status + (s.started_local ? " " + s.started_local : ""))),
+        el("td", { cls: "muted" }, s.note
+          ? `${s.note.reason.replace(/_/g, " ")} ×${s.note.count}: ${s.note.detail}` : ""))))));
+  }
+  if (tl.runs.length) {
+    card.append(el("div", { cls: "row muted" }, "Runs today: ",
+      tl.runs.map((r) => el("span", { cls: "chip" },
+        `${r.started_local || ""} ${r.bot} ${r.levels_done} lv ${r.outcome}`))));
+  }
+  return card;
+}
+
+function render() {
+  if (!state) return;
+  const pause = document.getElementById("pause");
+  pause.checked = !!state.paused;
+  document.getElementById("pausedNote").textContent =
+    state.paused ? "Paused: no scheduled run starts" : "";
+  const d = state.daemon || {};
+  document.getElementById("clock").textContent = d.now_local || "";
+  document.getElementById("daemonNote").textContent =
+    (d.keep_awake ? "PC kept awake · " : "") + `config reloads ${d.reloads || 0}` +
+    (d.last_error ? ` · last config edit rejected: ${d.last_error}` : "");
+  const bots = document.getElementById("bots");
+  const keepFocus = document.activeElement && bots.contains(document.activeElement);
+  if (!keepFocus) bots.replaceChildren(...(state.bots || []).map(botCard));
+  document.getElementById("devices").replaceChildren(...(state.devices || []).map(deviceCard));
+}
+
+async function refresh() {
+  try {
+    const r = await fetch("/api/state", { cache: "no-store", credentials: "same-origin" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    state = await r.json();
+    document.getElementById("globalMsg").textContent = "";
+    render();
+  } catch (err) {
+    say(document.getElementById("globalMsg"), "Cannot reach the daemon: " + err.message, false);
+  }
+}
+
+document.getElementById("pause").addEventListener("change", async (e) => {
+  try { await post("/api/pause", { paused: e.target.checked }); refresh(); }
+  catch (err) { say(document.getElementById("globalMsg"), err.message, false); }
+});
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

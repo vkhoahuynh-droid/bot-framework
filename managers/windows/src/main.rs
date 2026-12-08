@@ -8,10 +8,13 @@
 mod bundle;
 mod collect;
 mod config;
+mod daily;
+mod dashboard;
 mod devices;
 mod ios;
 mod manager;
 mod manifest;
+mod power;
 mod release;
 mod runner;
 mod scheduler;
@@ -45,7 +48,12 @@ commands:
   run-once [--bot <name>] [--device <serial>]
                                            run eligible bots now (devices in parallel)
   daemon                                   poll releases and run on schedule until Ctrl-C
-  status                                   installed versions, health and recent runs
+                                           (re-reads the config file while it runs)
+  status                                   installed versions, health, daily plans and
+                                           recent runs
+  schedule list                            daily schedule settings and today's progress
+  schedule on|off <bot>                    switch a bot's schedule.daily on or off in the
+                                           config file (a running daemon picks it up)
   report-triage [--dry-run]                upload bundles and open bot-failure issues for
                                            runs that need triage and are not reported yet
   unquarantine <bot> [<version>] [--channel stable|beta]
@@ -267,13 +275,19 @@ fn run(cli: Cli) -> Result<bool, String> {
                 s.store(true, Ordering::SeqCst);
             })
             .map_err(|e| format!("cannot install the Ctrl-C handler: {e}"))?;
-            scheduler::daemon(&mgr, &stop, Duration::from_secs(1));
+            let mut opts = scheduler::DaemonOptions::new(Duration::from_secs(1));
+            opts.config_path = Some(cli.config.clone());
+            if mgr.cfg.dashboard.enabled {
+                opts.dashboard = Some(dashboard::DashboardLaunch::new(mgr.cfg.dashboard.port));
+            }
+            scheduler::daemon_with(&mgr, &stop, opts);
             Ok(true)
         }
         "status" => {
             cmd_status(&mgr);
             Ok(true)
         }
+        "schedule" => cmd_schedule(&mgr, &cli),
         other => Err(format!("unknown command {other}")),
     }
 }
@@ -529,6 +543,7 @@ fn cmd_status(mgr: &Manager) {
         },
         triage::pending_count(mgr)
     );
+    cmd_daily_status(mgr);
     let history = mgr.collector.history(10);
     if !history.is_empty() {
         println!("recent runs:");
@@ -550,6 +565,224 @@ fn cmd_status(mgr: &Manager) {
             );
         }
     }
+}
+
+fn cmd_daily_status(mgr: &Manager) {
+    print!("{}", daily_report(mgr, daily::now(), &daily::LocalZone));
+}
+
+/// Today's daily plan for each phone, read-only: the running daemon owns `daily_plan.json`.
+/// A phone without a saved plan for today gets an in-memory preview (never saved, so the
+/// daemon's real plan may differ).
+fn daily_report(mgr: &Manager, now: i64, zone: &dyn daily::Zone) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if !mgr.cfg.bots.iter().any(|b| b.schedule.daily.is_some()) {
+        return out;
+    }
+    let _ = writeln!(out, "daily plans:");
+    let path = daily::plan_path(&mgr.data_dir);
+    let plans = match daily::load(&path) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(out, "    cannot read the plan: {e}");
+            return out;
+        }
+    };
+    // Phones listed in the config plus phones the daemon planned today.
+    let mut devices: Vec<String> = mgr
+        .cfg
+        .devices
+        .iter()
+        .filter(|d| d.enabled)
+        .map(|d| d.serial.clone())
+        .collect();
+    let today = zone
+        .local(now)
+        .map(|t| t.date().format("%Y-%m-%d").to_string());
+    for d in &plans.days {
+        if Some(&d.date) == today.as_ref() && !devices.contains(&d.device) {
+            devices.push(d.device.clone());
+        }
+    }
+    if devices.is_empty() {
+        let _ = writeln!(
+            out,
+            "    no plan yet: the daemon plans each phone it finds (or list phones under devices)"
+        );
+        return out;
+    }
+    let records = mgr.collector.all_records();
+    for serial in &devices {
+        let mut preview = None;
+        let day = match plans.today(serial, now, zone) {
+            Some(day) => day.clone(),
+            None => {
+                let bots: Vec<daily::DailyBot> = mgr
+                    .cfg
+                    .bots_for(serial, None)
+                    .into_iter()
+                    .filter_map(daily::DailyBot::from_config)
+                    .collect();
+                if bots.is_empty() {
+                    continue;
+                }
+                let mut scratch = plans.clone();
+                let mut rng = daily::Rng::from_clock();
+                if let Err(e) =
+                    daily::refresh(&mut scratch, serial, &bots, &records, now, zone, &mut rng)
+                {
+                    let _ = writeln!(out, "    {serial}: cannot plan: {e}");
+                    continue;
+                }
+                let Some(day) = scratch.today(serial, now, zone) else {
+                    continue;
+                };
+                preview = Some(" (preview, not saved: the daemon makes the real plan)");
+                day.clone()
+            }
+        };
+        let date = chrono::NaiveDate::parse_from_str(&day.date, "%Y-%m-%d").ok();
+        let progress = date
+            .map(|d| daily::progress_on(&records, serial, d, zone))
+            .unwrap_or_default();
+        let _ = writeln!(out, "    {serial} {}{}:", day.date, preview.unwrap_or(""));
+        for b in &day.bots {
+            let done = progress.get(&b.bot).copied().unwrap_or(0);
+            let target = b
+                .target
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "-".into());
+            let skip = b
+                .skip
+                .map(|r| format!(" ({})", r.as_str()))
+                .unwrap_or_default();
+            let _ = writeln!(out, "        {}: {done}/{target} levels{skip}", b.bot);
+        }
+        for s in &day.sessions {
+            let state = match (s.dropped, s.started_ms) {
+                (Some(r), _) => format!("dropped: {}", r.as_str()),
+                (None, Some(_)) => "started".into(),
+                (None, None) => format!(
+                    "up to {} levels",
+                    daily::session_levels(&day, s, progress.get(&s.bot).copied().unwrap_or(0))
+                ),
+            };
+            // Pre-check skips and deferrals of a session still pending (Phase 7c).
+            let state = match (&s.note, s.dropped) {
+                (Some(n), None) => format!("{state}; last {}: {}", n.reason.as_str(), n.detail),
+                _ => state,
+            };
+            let _ = writeln!(
+                out,
+                "        {} {} (share {}): {state}",
+                s.start_local, s.bot, s.share
+            );
+        }
+        if let Some(d) = daily::due(&day, &progress, now) {
+            let _ = writeln!(
+                out,
+                "        due now: {} up to {} levels",
+                d.bot, d.max_levels
+            );
+        }
+    }
+    out
+}
+
+/// `schedule list|on|off <bot>`.
+fn cmd_schedule(mgr: &Manager, cli: &Cli) -> Result<bool, String> {
+    let sub = cli
+        .positional
+        .first()
+        .map(String::as_str)
+        .ok_or("schedule needs a subcommand (expected list, on or off)")?;
+    match sub {
+        "list" => {
+            print!("{}", schedule_list(mgr, daily::now(), &daily::LocalZone));
+            Ok(true)
+        }
+        "on" | "off" => {
+            let bot = cli
+                .positional
+                .get(1)
+                .ok_or_else(|| format!("schedule {sub} needs a bot name"))?;
+            let enabled = sub == "on";
+            let changed = config::set_daily_enabled(&cli.config, bot, enabled)?;
+            println!(
+                "{bot}: schedule.daily {} in {}{}",
+                if enabled { "on" } else { "off" },
+                cli.config.display(),
+                if changed {
+                    "; a running daemon applies it within a minute"
+                } else {
+                    " (no change)"
+                }
+            );
+            Ok(true)
+        }
+        other => Err(format!(
+            "unknown schedule subcommand {other} (expected list, on or off)"
+        )),
+    }
+}
+
+fn schedule_list(mgr: &Manager, now: i64, zone: &dyn daily::Zone) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for bot in &mgr.cfg.bots {
+        let Some(d) = &bot.schedule.daily else {
+            let _ = writeln!(
+                out,
+                "{}: no daily schedule{}",
+                bot.name,
+                if bot.enabled { "" } else { " [bot disabled]" }
+            );
+            continue;
+        };
+        let range = |r: config::RangeSpec| {
+            if r.min == r.max {
+                r.min.to_string()
+            } else {
+                format!("{}-{}", r.min, r.max)
+            }
+        };
+        let days: Vec<String> = d
+            .days
+            .iter()
+            .map(|w| format!("{w:?}").to_lowercase())
+            .collect();
+        let _ = writeln!(
+            out,
+            "{}: daily {}{}",
+            bot.name,
+            if d.enabled { "on" } else { "off" },
+            if bot.enabled { "" } else { " [bot disabled]" }
+        );
+        let _ = writeln!(
+            out,
+            "    days {}; windows {}; levels {}; sessions {}; rest days/week {}",
+            days.join(","),
+            bot.schedule.windows.join(", "),
+            range(d.levels),
+            range(d.sessions),
+            range(d.rest_days_per_week)
+        );
+        let _ = writeln!(
+            out,
+            "    min gap {} min; min battery {}%; defer if in use {}; skip dates {}",
+            d.min_gap_minutes,
+            d.min_battery,
+            if d.defer_if_in_use { "yes" } else { "no" },
+            if d.skip_dates.is_empty() {
+                "-".to_string()
+            } else {
+                d.skip_dates.join(", ")
+            }
+        );
+    }
+    out.push_str(&daily_report(mgr, now, zone));
+    out
 }
 
 fn summarize(results: &[PassResult]) -> bool {
@@ -664,5 +897,103 @@ mod tests {
         assert_eq!(run(cli(&["status"])), Ok(true));
         assert_eq!(run(cli(&["unquarantine", "fillwords"])), Ok(true));
         assert!(run(cli(&["unquarantine"])).is_err());
+    }
+
+    const SCHEDULE_CFG: &str = r#"{"github_token_env":"BOT_MANAGER_TEST_UNSET_TOKEN",
+        "api_base":"http://127.0.0.1:9",
+        "bots":[{"name":"alpha","repo":"o/alpha","schedule":{"windows":["16:00-21:00"],
+                  "daily":{"levels":[25,35],"sessions":[3,5],"days":["mon","sat"],
+                           "min_gap_minutes":25,"skip_dates":["2026-12-25"]}}},
+                {"name":"beta","repo":"o/beta"}],
+        "devices":[{"serial":"R58M"}]}"#;
+
+    #[test]
+    fn schedule_command_lists_and_switches_daily() {
+        let t = util::testutil::TempDir::new("cli-schedule");
+        let cfg_path = t.path().join("manager.json");
+        std::fs::write(&cfg_path, SCHEDULE_CFG).expect("write");
+        let cli = |args: &[&str]| {
+            let mut a = vec!["--config", cfg_path.to_str().expect("utf8")];
+            a.extend_from_slice(args);
+            parse(&a).expect("ok").expect("cli")
+        };
+        let daily_on = || {
+            Config::load(&cfg_path).expect("valid").bots[0]
+                .schedule
+                .daily
+                .as_ref()
+                .expect("daily")
+                .enabled
+        };
+
+        assert_eq!(run(cli(&["schedule", "list"])), Ok(true));
+        assert_eq!(run(cli(&["schedule", "off", "alpha"])), Ok(true));
+        assert!(!daily_on());
+        assert_eq!(
+            run(cli(&["schedule", "off", "alpha"])),
+            Ok(true),
+            "idempotent"
+        );
+        assert_eq!(run(cli(&["schedule", "on", "alpha"])), Ok(true));
+        assert!(daily_on());
+        let before = std::fs::read_to_string(&cfg_path).expect("read");
+        let err = run(cli(&["schedule", "on", "beta"])).expect_err("no daily");
+        assert!(err.contains("beta has no schedule.daily"), "{err}");
+        let err = run(cli(&["schedule", "off", "nobody"])).expect_err("no bot");
+        assert!(err.contains("no bot named nobody"), "{err}");
+        assert!(run(cli(&["schedule", "on"]))
+            .expect_err("no name")
+            .contains("needs a bot name"));
+        assert!(run(cli(&["schedule"])).is_err());
+        assert!(run(cli(&["schedule", "toggle", "alpha"]))
+            .expect_err("bad sub")
+            .contains("unknown schedule subcommand"));
+        assert_eq!(std::fs::read_to_string(&cfg_path).expect("read"), before);
+        // Neither status nor schedule list writes the daily plan (the daemon owns it).
+        assert_eq!(run(cli(&["status"])), Ok(true));
+        assert!(!t.path().join("data").join(daily::PLAN_FILE).exists());
+    }
+
+    #[test]
+    fn schedule_list_shows_settings_and_the_saved_plan() {
+        let t = util::testutil::TempDir::new("cli-schedule-list");
+        let cfg_path = t.path().join("manager.json");
+        std::fs::write(&cfg_path, SCHEDULE_CFG).expect("write");
+        let mgr = build_manager(Config::load(&cfg_path).expect("cfg")).expect("manager");
+        let zone = daily::LocalZone;
+        let now = daily::now();
+
+        // No plan saved yet: a preview, and nothing is written.
+        let text = schedule_list(&mgr, now, &zone);
+        assert!(text.contains("alpha: daily on"), "{text}");
+        assert!(
+            text.contains("days mon,sat; windows 16:00-21:00; levels 25-35; sessions 3-5"),
+            "{text}"
+        );
+        assert!(text.contains("min gap 25 min; min battery 30%"), "{text}");
+        assert!(text.contains("skip dates 2026-12-25"), "{text}");
+        assert!(text.contains("beta: no daily schedule"), "{text}");
+        assert!(text.contains("R58M"), "{text}");
+        assert!(text.contains("preview, not saved"), "{text}");
+        let plan_path = daily::plan_path(&mgr.data_dir);
+        assert!(!plan_path.exists());
+
+        // A saved plan is shown as saved, unchanged, with progress from history.
+        let mut file = daily::PlanFile::default();
+        let bots: Vec<daily::DailyBot> = mgr
+            .cfg
+            .bots
+            .iter()
+            .filter_map(daily::DailyBot::from_config)
+            .collect();
+        let mut rng = daily::Rng::new(3);
+        daily::refresh(&mut file, "R58M", &bots, &[], now, &zone, &mut rng).expect("plan");
+        daily::save(&plan_path, &file).expect("save");
+        let saved = std::fs::read(&plan_path).expect("read");
+        let text = schedule_list(&mgr, now, &zone);
+        assert!(!text.contains("preview"), "{text}");
+        assert!(text.contains("R58M"), "{text}");
+        assert!(text.contains("alpha: 0/"), "{text}");
+        assert_eq!(std::fs::read(&plan_path).expect("read"), saved, "read-only");
     }
 }

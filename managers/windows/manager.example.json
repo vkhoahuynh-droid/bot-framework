@@ -17,8 +17,18 @@
       "max_run_secs": 7200,
       "stall_timeout_secs": 600,
       "schedule": {
-        "every_minutes": 180,
-        "windows": ["08:00-12:00", "18:00-23:30"]
+        "windows": ["08:00-12:00", "18:00-23:30"],
+        "daily": {
+          "enabled": true,
+          "days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+          "rest_days_per_week": [0, 1],
+          "levels": [20, 30],
+          "sessions": [2, 4],
+          "min_gap_minutes": 45,
+          "min_battery": 30,
+          "defer_if_in_use": true,
+          "skip_dates": []
+        }
       }
     }
   ],
@@ -57,5 +67,9 @@
     "wda_bundle_suffix": null,
     "ddi_cache_dir": null,
     "expiry_warn_hours": 24
+  },
+  "dashboard": {
+    "enabled": true,
+    "port": 17823
   }
 }

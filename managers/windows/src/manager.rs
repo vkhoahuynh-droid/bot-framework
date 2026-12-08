@@ -10,8 +10,9 @@ use crate::ios::{
 };
 use crate::log;
 use crate::manifest::{PLATFORM, PLATFORM_IOS};
+use crate::power::{self, LockState, Phone, WakeGuard};
 use crate::release::{GitHubWrite, ReleaseSource};
-use crate::runner::{run_bot, RunSpec, REPORT_FILE};
+use crate::runner::{run_bot, RunResult, RunSpec, Stop, REPORT_FILE};
 use crate::store::{verdict, HealthEvent, Store, SyncOutcome, Verdict};
 use crate::triage;
 use crate::util::safe_component;
@@ -25,6 +26,8 @@ use std::time::Duration;
 pub const MANAGER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Run folders kept per bot and device (oldest are pruned; collected evidence stays).
 pub const KEEP_RUNS: usize = 30;
+/// `history.jsonl` outcome of a daily session skipped at a secure lock screen.
+pub const DEVICE_LOCKED: &str = "device_locked";
 
 pub struct Manager {
     pub cfg: Config,
@@ -62,13 +65,32 @@ pub struct PreparedRun {
     pub channel: Channel,
     pub version: String,
     pub serial: String,
+    /// The game's Android package from the manifest (the in-use check ignores it).
+    pub package: Option<String>,
     pub spec: RunSpec,
+}
+
+/// How `execute_daily` ended.
+#[derive(Debug)]
+pub enum DailyEnd {
+    /// The bot ran (or `execute` failed).
+    Ran(Result<RunRecord, String>),
+    /// A secure lock screen stayed up: the bot did not start. Holds the neutral
+    /// `device_locked` history record.
+    DeviceLocked(Result<RunRecord, String>),
 }
 
 #[derive(Debug, Clone)]
 pub enum Prepared {
     Run(Box<PreparedRun>),
     Skip { bot: String, reason: String },
+}
+
+/// Per-run settings that replace the bot's config for one run only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunOptions {
+    /// `--max-levels` for this run instead of the bot's `max_levels` (daily sessions).
+    pub max_levels: Option<u64>,
 }
 
 impl Manager {
@@ -104,12 +126,17 @@ impl Manager {
 
     /// Installs the newest release for every channel a bot uses. Returns false on any failure.
     pub fn sync(&self, only: Option<&str>) -> bool {
+        self.sync_with(&self.cfg, only)
+    }
+
+    /// `sync` for the bots and devices of `cfg` (the daemon's live-reloaded config).
+    pub fn sync_with(&self, cfg: &Config, only: Option<&str>) -> bool {
         let mut ok = true;
-        for bot in self.cfg.bots.iter().filter(|b| b.enabled) {
+        for bot in cfg.bots.iter().filter(|b| b.enabled) {
             if only.is_some_and(|o| o != bot.name) {
                 continue;
             }
-            for channel in self.cfg.channels_for(bot) {
+            for channel in cfg.channels_for(bot) {
                 let ch = channel.as_str();
                 match self.store.sync(bot, channel, self.source.as_ref()) {
                     Ok(SyncOutcome::NoRelease) => {
@@ -147,12 +174,12 @@ impl Manager {
 
     /// `adb connect` configured TCP targets, then `adb devices -l`.
     pub fn discover(&self) -> Result<Vec<DeviceEntry>, String> {
-        for d in self
-            .cfg
-            .devices
-            .iter()
-            .filter(|d| d.enabled && d.auto_connect)
-        {
+        self.discover_with(&self.cfg)
+    }
+
+    /// `discover` with the TCP targets of `cfg`.
+    pub fn discover_with(&self, cfg: &Config) -> Result<Vec<DeviceEntry>, String> {
+        for d in cfg.devices.iter().filter(|d| d.enabled && d.auto_connect) {
             if devices::is_tcp_serial(&d.serial) && !devices::connect(self.adb.as_ref(), &d.serial)
             {
                 log!("devices", "adb connect {} failed", d.serial);
@@ -164,14 +191,7 @@ impl Manager {
     /// Online devices the manager may use: all of them when `devices` is empty in the config,
     /// otherwise only the listed, enabled ones.
     pub fn targets(&self, found: &[DeviceEntry]) -> Vec<String> {
-        found
-            .iter()
-            .filter(|d| d.online())
-            .filter(|d| {
-                self.cfg.devices.is_empty() || self.cfg.device(&d.serial).is_some_and(|c| c.enabled)
-            })
-            .map(|d| d.serial.clone())
-            .collect()
+        targets_in(&self.cfg, found)
     }
 
     /// USB iPhones via `go-ios` (empty when `ios` is not enabled/configured).
@@ -184,42 +204,37 @@ impl Manager {
 
     /// Paired USB iPhones the manager may use (respecting `devices` enablement in `manager.json`).
     pub fn ios_targets(&self, found: &[IosDevice]) -> Vec<String> {
-        found
-            .iter()
-            .filter(|d| d.online())
-            .filter(|d| {
-                self.cfg.devices.is_empty() || self.cfg.device(&d.udid).is_some_and(|c| c.enabled)
-            })
-            .map(|d| d.udid.clone())
-            .collect()
+        ios_targets_in(&self.cfg, found)
     }
 
     /// Bots configured to run on a device.
     pub fn bots_for(&self, serial: &str, only: Option<&str>) -> Vec<&BotConfig> {
-        let dev = self.cfg.device(serial);
-        self.cfg
-            .bots
-            .iter()
-            .filter(|b| b.enabled && only.is_none_or(|o| o == b.name))
-            .filter(|b| dev.is_none_or(|d| d.runs_bot(&b.name)))
-            .collect()
+        self.cfg.bots_for(serial, only)
     }
 
     pub fn channel_for(&self, serial: &str, bot: &BotConfig) -> Channel {
-        self.cfg
-            .device(serial)
-            .and_then(|d| d.channel_override)
-            .unwrap_or(bot.channel)
+        self.cfg.channel_for(serial, bot)
     }
 
-    /// Checks gates and builds the bot command for each bot on a device.
+    #[cfg(test)]
     pub fn prepare(&self, serial: &str, bots: &[&BotConfig]) -> Vec<Prepared> {
-        let dev_cfg = self.cfg.device(serial);
+        self.prepare_android(&self.cfg, serial, bots, RunOptions::default())
+    }
+
+    /// Checks gates and builds the bot command for each bot on an Android device.
+    fn prepare_android(
+        &self,
+        cfg: &Config,
+        serial: &str,
+        bots: &[&BotConfig],
+        opts: RunOptions,
+    ) -> Vec<Prepared> {
+        let dev_cfg = cfg.device(serial);
         let mut root: Option<RootInfo> = None;
         let mut codes: HashMap<String, Option<u64>> = HashMap::new();
         let mut out = Vec::new();
         for bot in bots {
-            let channel = self.channel_for(serial, bot);
+            let channel = cfg.channel_for(serial, bot);
             let installed = match self.store.installed(&bot.name, channel) {
                 Ok(i) => i,
                 Err(e) => {
@@ -295,7 +310,7 @@ impl Manager {
                 "--report".into(),
                 run_dir.join(REPORT_FILE).to_string_lossy().into_owned(),
             ]);
-            if let Some(n) = bot.max_levels {
+            if let Some(n) = opts.max_levels.or(bot.max_levels) {
                 args.extend(["--max-levels".into(), n.to_string()]);
             }
             // Only when set: bots built before the flag existed reject it as unknown.
@@ -325,6 +340,7 @@ impl Manager {
                 channel,
                 version: installed.version.clone(),
                 serial: serial.to_string(),
+                package: Some(package.to_string()),
                 spec: RunSpec {
                     program: plat.exe.clone(),
                     args,
@@ -339,7 +355,13 @@ impl Manager {
 
     /// Checks iOS gates (pairing, iOS version, WDA signing expiry, game `CFBundleVersion`) and
     /// ensures the per-device tunnel + WDA runner are up before building each `windows-ios` run.
-    pub fn prepare_ios(&self, udid: &str, bots: &[&BotConfig]) -> Vec<Prepared> {
+    fn prepare_ios(
+        &self,
+        cfg: &Config,
+        udid: &str,
+        bots: &[&BotConfig],
+        opts: RunOptions,
+    ) -> Vec<Prepared> {
         let skip_all = |reason: String| -> Vec<Prepared> {
             bots.iter()
                 .map(|b| Prepared::Skip {
@@ -410,7 +432,7 @@ impl Manager {
                 // and must never trigger auto-rollback or quarantine.
                 if self.cfg.health_check.enabled {
                     for bot in bots {
-                        let ch = self.channel_for(udid, bot);
+                        let ch = cfg.channel_for(udid, bot);
                         if let Ok(inst) = self.store.installed(&bot.name, ch) {
                             let _ = self.store.record_run(
                                 &bot.name,
@@ -465,12 +487,12 @@ impl Manager {
             }
         }
 
-        let dev_cfg = self.cfg.device(udid);
+        let dev_cfg = cfg.device(udid);
         let allow = dev_cfg.is_some_and(|d| d.allow_untested_version);
         let mut wda_url: Option<String> = None;
         let mut out = Vec::new();
         for bot in bots {
-            let channel = self.channel_for(udid, bot);
+            let channel = cfg.channel_for(udid, bot);
             let installed = match self.store.installed(&bot.name, channel) {
                 Ok(i) => i,
                 Err(e) => {
@@ -546,7 +568,7 @@ impl Manager {
                 "--report".into(),
                 run_dir.join(REPORT_FILE).to_string_lossy().into_owned(),
             ]);
-            if let Some(n) = bot.max_levels {
+            if let Some(n) = opts.max_levels.or(bot.max_levels) {
                 args.extend(["--max-levels".into(), n.to_string()]);
             }
             if let Some(n) = bot.target_level.filter(|&n| n > 0) {
@@ -575,6 +597,7 @@ impl Manager {
                 channel,
                 version: installed.version.clone(),
                 serial: udid.to_string(),
+                package: None,
                 spec: RunSpec {
                     program: plat.exe.clone(),
                     args,
@@ -589,9 +612,21 @@ impl Manager {
 
     /// Prepares runs for either an Android serial or an iOS UDID.
     pub fn prepare_target(&self, target: &Target, bots: &[&BotConfig]) -> Vec<Prepared> {
+        self.prepare_target_with(&self.cfg, target, bots, RunOptions::default())
+    }
+
+    /// `prepare_target` with the device settings of `cfg` (the daemon's live config) and
+    /// per-run overrides. The bot configs are never changed.
+    pub fn prepare_target_with(
+        &self,
+        cfg: &Config,
+        target: &Target,
+        bots: &[&BotConfig],
+        opts: RunOptions,
+    ) -> Vec<Prepared> {
         match target.kind {
-            DeviceKind::Android => self.prepare(&target.serial, bots),
-            DeviceKind::Ios => self.prepare_ios(&target.serial, bots),
+            DeviceKind::Android => self.prepare_android(cfg, &target.serial, bots, opts),
+            DeviceKind::Ios => self.prepare_ios(cfg, &target.serial, bots, opts),
         }
     }
 
@@ -642,6 +677,89 @@ impl Manager {
         Ok(record)
     }
 
+    /// A daily session on an Android phone (Phase 7c): wake it, check the lock screen, run it
+    /// through `execute`, and restore the phone on every exit path (`WakeGuard`).
+    ///
+    /// `was_screen_off` comes from the pre-checks; `settle` is the pause before the lock check.
+    /// A phone still locked after a second `wm dismiss-keyguard` is never unlocked by the
+    /// manager: the session ends as `device_locked` (neutral: no health gate, no triage). An
+    /// unreadable lock state does not block the run (the bot reports what it finds).
+    pub fn execute_daily(
+        &self,
+        run: &PreparedRun,
+        cancel: &Arc<AtomicBool>,
+        was_screen_off: bool,
+        settle: Duration,
+    ) -> DailyEnd {
+        let phone = Phone::new(self.adb.as_ref(), &run.serial);
+        let stay_on = phone.stay_on_setting();
+        let _restore = WakeGuard::new(phone, was_screen_off, stay_on);
+        for e in phone.wake() {
+            log!("power", "WARN {}: wake: {e}", run.serial);
+        }
+        power::settle(settle, cancel);
+        let mut lock = phone.lock_state();
+        if lock == LockState::Locked && !cancel.load(Ordering::SeqCst) {
+            // A non-secure keyguard can take a moment to go: ask once more.
+            if let Err(e) = phone.dismiss_keyguard() {
+                log!("power", "WARN {}: {e}", run.serial);
+            }
+            power::settle(settle, cancel);
+            lock = phone.lock_state();
+        }
+        match lock {
+            LockState::Locked => {
+                log!(
+                    "daily",
+                    "{}: device_locked: a secure lock screen is up; skipping {} (the manager \
+                     never enters a PIN; set the screen lock to None or Swipe)",
+                    run.serial,
+                    run.bot
+                );
+                DailyEnd::DeviceLocked(self.record_device_locked(run))
+            }
+            LockState::Unknown => {
+                log!(
+                    "power",
+                    "WARN {}: cannot read the lock screen state; running {} anyway",
+                    run.serial,
+                    run.bot
+                );
+                DailyEnd::Ran(self.execute(run, cancel))
+            }
+            LockState::Unlocked => DailyEnd::Ran(self.execute(run, cancel)),
+        }
+    }
+
+    /// Appends a `device_locked` record to `history.jsonl`: no levels, no triage, and not
+    /// counted by the health gate (the bot never started).
+    fn record_device_locked(&self, run: &PreparedRun) -> Result<RunRecord, String> {
+        let now = crate::util::now_ms();
+        let result = RunResult {
+            stop: Stop::Exited,
+            exit_code: None,
+            outcome: DEVICE_LOCKED.into(),
+            started_ms: now,
+            ended_ms: now,
+            event_counts: Default::default(),
+            invalid_lines: 0,
+            levels: 0,
+            started: None,
+            finished: None,
+            protocol_warnings: Vec::new(),
+        };
+        let ctx = RunContext {
+            run_id: run.run_id.clone(),
+            bot: run.bot.clone(),
+            version: run.version.clone(),
+            channel: run.channel.as_str().to_string(),
+            device: run.serial.clone(),
+            run_dir: run.spec.run_dir.clone(),
+        };
+        let analyzed = self.collector.analyze(&ctx, &result)?;
+        self.collector.finish(&ctx, analyzed)
+    }
+
     /// Counts the run toward the post-update health gate; on an automatic rollback the record
     /// says so and is marked for triage.
     fn apply_health(&self, run: &PreparedRun, rec: &mut RunRecord) {
@@ -686,6 +804,24 @@ impl Manager {
             Err(e) => log!("health", "{}: cannot update health state: {e}", run.bot),
         }
     }
+}
+
+/// Online adb devices `cfg` lets the manager use.
+pub fn targets_in(cfg: &Config, found: &[DeviceEntry]) -> Vec<String> {
+    found
+        .iter()
+        .filter(|d| d.online() && cfg.uses_device(&d.serial))
+        .map(|d| d.serial.clone())
+        .collect()
+}
+
+/// Paired iPhones `cfg` lets the manager use.
+pub fn ios_targets_in(cfg: &Config, found: &[IosDevice]) -> Vec<String> {
+    found
+        .iter()
+        .filter(|d| d.online() && cfg.uses_device(&d.udid))
+        .map(|d| d.udid.clone())
+        .collect()
 }
 
 /// Sortable, unique run id: `20261206-153012-123-000007`.
