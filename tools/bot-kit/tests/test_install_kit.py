@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -92,7 +94,7 @@ class InstallKitTests(unittest.TestCase):
                 self._template_toml(root),
             )
 
-    def test_ad_closer_local_path_keeps_lockfile(self):
+    def test_ad_closer_local_path_never_copies_lockfile(self):
         local = install_kit.KIT_ROOT / 'modules/bot-ad-closer'
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -101,7 +103,56 @@ class InstallKitTests(unittest.TestCase):
             )
             self.assertIn(f'bot-ad-closer = {{ path = "{local.resolve().as_posix()}" }}', self._template_toml(root))
             self.assertEqual(len(res['rewritten']), 1)
-            self.assertTrue((root / 'templates/rust-android-driver/Cargo.lock').is_file())
+            self.assertFalse((root / 'templates/rust-android-driver/Cargo.lock').exists())
+            self.assertFalse(any(p.endswith('Cargo.lock') for p in res['copied']))
+
+    def test_lockfile_excluded_even_when_present_in_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = root / 'templates/rust-android-driver/Cargo.lock'
+            lock.parent.mkdir(parents=True)
+            lock.write_text('# bot-owned lockfile\n', encoding='utf-8')
+            res = install_kit.install(tmp, run_check=False, with_rust_android_template=True)
+            self.assertEqual(lock.read_text(encoding='utf-8'), '# bot-owned lockfile\n')
+            self.assertNotIn(str(lock), res['copied'])
+
+    def test_is_excluded_template_file(self):
+        self.assertTrue(install_kit.is_excluded_template_file(Path('templates/rust-android-driver/Cargo.lock')))
+        self.assertFalse(install_kit.is_excluded_template_file(Path('templates/rust-android-driver/Cargo.toml')))
+        self.assertFalse(install_kit.is_excluded_template_file(Path('managers/windows/Cargo.lock')))
+
+    def test_legacy_orchestrator_agent_warns_and_is_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.claude').mkdir()
+            (root / '.claude/settings.json').write_text(json.dumps({'agent': 'orchestrator'}), encoding='utf-8')
+            res = install_kit.install(tmp, dry_run=True, run_check=False)
+            self.assertEqual(len(res['warnings']), 1)
+            self.assertIn('"agent": "orchestrator"', res['warnings'][0])
+
+    def test_no_warning_without_legacy_agent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.claude').mkdir()
+            (root / '.claude/settings.json').write_text(json.dumps({'agent': 'custom'}), encoding='utf-8')
+            res = install_kit.install(tmp, run_check=False)
+            self.assertEqual(res['warnings'], [])
+        with tempfile.TemporaryDirectory() as tmp:
+            res = install_kit.install(tmp, run_check=False)  # fresh install: file is created
+            self.assertEqual(res['warnings'], [])
+
+    def test_merge_claude_settings_warning_goes_to_stderr_without_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'src.json'
+            dst = Path(tmp) / 'dst.json'
+            src.write_text(json.dumps({'env': {'A': '1'}}), encoding='utf-8')
+            dst.write_text(json.dumps({'agent': 'orchestrator'}), encoding='utf-8')
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                status = install_kit.merge_claude_settings(src, dst, dry_run=False)
+            self.assertEqual(status, 'merged')
+            self.assertIn('WARNING', err.getvalue())
+            self.assertEqual(json.loads(dst.read_text(encoding='utf-8'))['agent'], 'orchestrator')
 
     def test_ad_closer_dry_run_records_rewrite_without_writing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -152,6 +203,8 @@ class InstallKitTests(unittest.TestCase):
             self.assertTrue(cc['custom'])
             self.assertEqual(cc['env']['CUSTOM_ENV'], '1')
             self.assertEqual(cc['agent'], 'orchestrator')
+            self.assertEqual(len(res['warnings']), 1)
+            self.assertIn('orchestrator', res['warnings'][0])
 
     def test_merge_claude_does_not_inject_null_agent(self):
         with tempfile.TemporaryDirectory() as tmp:

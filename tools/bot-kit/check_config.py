@@ -17,7 +17,13 @@ REQUIRED_FILES = (
     'protocols/orchestration.md',
     'protocols/context-lifecycle.md',
     'protocols/validation.md',
+    'protocols/android-e2e.md',
     'protocols/framework-improvement.md',
+    'protocols/ad-closer.md',
+    'protocols/bot-contract.md',
+    'protocols/fix-loop.md',
+    'protocols/ios-host.md',
+    'protocols/windows-host.md',
     'context/INDEX.md',
     'context/orchestrator-checkpoint.md',
     'context/executor-checkpoint.md',
@@ -67,18 +73,23 @@ def check_experience(issues, root=ROOT):
             issues.append(f'experience/{name} is stale; run python tools/bot-kit/experience.py render')
 
 
-def check_links(issues):
+LINK_SCAN_GLOBS = (
+    '*.md', '*.txt',
+    'protocols/*.md', 'context/*.md', '.agents/**/*.md',
+    'docs/*.md', 'docs/*.txt',
+    'modules/*/README.md', 'templates/*/README.md', 'managers/*/README.md',
+)
+
+
+def check_links(issues, root=ROOT):
     """Verify referenced protocols/*.md and context/*.md files exist in the kit."""
     pattern = re.compile(r'\b((?:protocols|context)/[A-Za-z0-9_.-]+\.md)\b')
-    scan_files = list(ROOT.glob('*.md')) + list(ROOT.glob('*.txt'))
-    scan_files += list((ROOT / 'protocols').glob('*.md'))
-    scan_files += list((ROOT / 'context').glob('*.md'))
-    scan_files += list((ROOT / '.agents').rglob('*.md'))
+    scan_files = sorted({p for g in LINK_SCAN_GLOBS for p in root.glob(g) if p.is_file()})
     for path in scan_files:
         text = path.read_text(encoding='utf-8')
         for match in sorted(set(pattern.findall(text))):
-            if not (ROOT / match).is_file():
-                issues.append(f'Broken reference in {path.relative_to(ROOT)}: {match}')
+            if not (root / match).is_file():
+                issues.append(f'Broken reference in {path.relative_to(root).as_posix()}: {match}')
 
 
 def main():

@@ -29,6 +29,7 @@ ALWAYS_UPDATE_DIRS = ('protocols', '.codex', '.claude/agents', '.agents', 'tools
 EXTRA_FILES = ('tools/mumu_env.py',)
 ENSURE_DIRS = ('artifacts', 'data/app/game', 'data/data/game')
 RUST_ANDROID_TEMPLATE_DIR = 'templates/rust-android-driver'
+TEMPLATE_EXCLUDE_FILES = frozenset({f'{RUST_ANDROID_TEMPLATE_DIR}/Cargo.lock'})
 IGNORE_FILES = ('.gitignore', '.ignore')
 AD_CLOSER_MANIFEST = 'modules/bot-ad-closer/Cargo.toml'
 AD_CLOSER_GIT = bump_ad_closer.DEFAULT_GIT
@@ -70,6 +71,12 @@ def is_ignored_artifact(path):
     return '__pycache__' in parts or 'target' in parts or built_helper or path.suffix in ('.pyc', '.zip')
 
 
+def is_excluded_template_file(rel):
+    """Template files never copied: the template's Cargo.lock pins the kit-local path source
+    of bot-ad-closer (and stale versions), so the target bot must resolve its own lockfile."""
+    return rel.as_posix() in TEMPLATE_EXCLUDE_FILES
+
+
 def merge_ignore(src, dst, dry_run):
     """Append missing ignore lines from src into dst without removing existing rules."""
     src_lines = [line.rstrip('\r\n') for line in src.read_text(encoding='utf-8').splitlines()]
@@ -88,8 +95,19 @@ def merge_ignore(src, dst, dry_run):
     return f'appended_{len(to_add)}'
 
 
-def merge_claude_settings(src, dst, dry_run):
-    """Merge kit .claude/settings.json keys without clobbering unrelated settings."""
+LEGACY_AGENT_WARNING = (
+    '{path}: "agent": "orchestrator" is still set from an older kit. The kit no longer makes the '
+    'main Claude Code session run as the orchestrator agent; remove the "agent" key unless you '
+    'deliberately want that. It was left unchanged.'
+)
+
+
+def merge_claude_settings(src, dst, dry_run, warnings=None):
+    """Merge kit .claude/settings.json keys without clobbering unrelated settings.
+
+    Appends a message to `warnings` (if given) when the existing file still pins
+    "agent": "orchestrator" and the kit no longer sets it; the key is preserved.
+    """
     src_data = json.loads(src.read_text(encoding='utf-8'))
     if not dst.exists():
         if not dry_run:
@@ -97,6 +115,12 @@ def merge_claude_settings(src, dst, dry_run):
             dst.write_text(json.dumps(src_data, indent=2) + '\n', encoding='utf-8')
         return 'created'
     dst_data = json.loads(dst.read_text(encoding='utf-8'))
+    if dst_data.get('agent') == 'orchestrator' and src_data.get('agent') != 'orchestrator':
+        message = LEGACY_AGENT_WARNING.format(path=dst)
+        if warnings is not None:
+            warnings.append(message)
+        else:
+            print(f'WARNING: {message}', file=sys.stderr)
     merged = dict(dst_data)
     if 'agent' in src_data:
         merged.setdefault('agent', src_data['agent'])
@@ -159,9 +183,9 @@ def install(
         'created_dirs': [],
         'merged': {},
         'rewritten': [],
+        'warnings': [],
     }
     template_manifest = f'{RUST_ANDROID_TEMPLATE_DIR}/Cargo.toml'
-    template_lock = f'{RUST_ANDROID_TEMPLATE_DIR}/Cargo.lock'
     ad_spec = ad_closer_spec(ad_closer_git, ad_closer_tag, ad_closer_path) if with_rust_android_template else None
 
     for name in TOP_FILES:
@@ -184,10 +208,8 @@ def install(
             continue
         for src in sorted(src_dir.rglob('*')):
             rel = src.relative_to(KIT_ROOT)
-            if not src.is_file() or is_ignored_artifact(rel):
+            if not src.is_file() or is_ignored_artifact(rel) or is_excluded_template_file(rel):
                 continue
-            if rel.as_posix() == template_lock and 'git' in ad_spec:
-                continue  # the path-based lockfile would pin a stale source; let Cargo resolve the git dep
             if rel.as_posix() == template_manifest:
                 rewrite_ad_closer(src, target / rel, ad_spec, dry_run, actions)
                 continue
@@ -214,7 +236,7 @@ def install(
     cc_src = KIT_ROOT / '.claude/settings.json'
     if cc_src.is_file():
         actions['merged']['.claude/settings.json'] = merge_claude_settings(
-            cc_src, target / '.claude/settings.json', dry_run=dry_run
+            cc_src, target / '.claude/settings.json', dry_run=dry_run, warnings=actions['warnings']
         )
 
     if run_check and not dry_run:
@@ -253,6 +275,8 @@ def main():
         ad_closer_tag=args.ad_closer_tag,
         ad_closer_path=args.ad_closer_path,
     )
+    for message in result['warnings']:
+        print(f'WARNING: {message}', file=sys.stderr)
     print(json.dumps(result, indent=2))
     return 0 if result.get('check_config_exit', 0) == 0 else 1
 
