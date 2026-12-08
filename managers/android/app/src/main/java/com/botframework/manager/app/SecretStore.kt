@@ -11,9 +11,10 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * The fine-grained GitHub token, encrypted with an Android Keystore AES-GCM key and kept in
- * app-private preferences. It is never logged, never written in clear, and never shown again
- * in the UI (only whether one is saved).
+ * The fine-grained GitHub tokens, encrypted with an Android Keystore AES-GCM key and kept in
+ * app-private preferences: the main manager token, and an optional diagnostics token used only
+ * for bundle uploads to the diagnostics repo. They are never logged, never written in clear,
+ * and never shown again in the UI (only whether one is saved).
  */
 class SecretStore(ctx: Context) {
     private val prefs = ctx.getSharedPreferences("secrets", Context.MODE_PRIVATE)
@@ -33,37 +34,50 @@ class SecretStore(ctx: Context) {
     }
 
     fun hasToken(): Boolean = prefs.contains(PREF)
+    fun token(): String? = read(PREF)
+    fun setToken(token: String) = write(PREF, token)
+    fun clear() = remove(PREF)
 
-    fun token(): String? {
-        val stored = prefs.getString(PREF, null) ?: return null
+    /** Optional diagnostics token (Contents write on the diagnostics repo only). */
+    fun hasDiagnosticsToken(): Boolean = prefs.contains(PREF_DIAGNOSTICS)
+    fun diagnosticsToken(): String? = read(PREF_DIAGNOSTICS)
+    fun setDiagnosticsToken(token: String) = write(PREF_DIAGNOSTICS, token)
+    fun clearDiagnosticsToken() = remove(PREF_DIAGNOSTICS)
+
+    /** Every saved token, for scrubbing logs, bundles and issue text. */
+    fun allTokens(): List<String> = listOfNotNull(token(), diagnosticsToken())
+
+    private fun read(pref: String): String? {
+        val stored = prefs.getString(pref, null) ?: return null
         return try {
             val raw = Base64.decode(stored, Base64.NO_WRAP)
             val iv = raw.copyOfRange(0, 12)
             val c = Cipher.getInstance("AES/GCM/NoPadding")
             c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, iv))
-            String(c.doFinal(raw, 12, raw.size - 12), Charsets.UTF_8)
+            String(c.doFinal(raw, 12, raw.size - 12), Charsets.UTF_8).takeIf { it.isNotBlank() }
         } catch (_: Exception) {
             null // key lost (app data restored elsewhere): the user enters the token again
         }
     }
 
-    fun setToken(token: String) {
+    private fun write(pref: String, token: String) {
         val t = token.trim()
         if (t.isEmpty()) {
-            clear(); return
+            remove(pref); return
         }
         val c = Cipher.getInstance("AES/GCM/NoPadding")
         c.init(Cipher.ENCRYPT_MODE, key())
         val enc = c.iv + c.doFinal(t.toByteArray(Charsets.UTF_8))
-        prefs.edit().putString(PREF, Base64.encodeToString(enc, Base64.NO_WRAP)).apply()
+        prefs.edit().putString(pref, Base64.encodeToString(enc, Base64.NO_WRAP)).apply()
     }
 
-    fun clear() {
-        prefs.edit().remove(PREF).apply()
+    private fun remove(pref: String) {
+        prefs.edit().remove(pref).apply()
     }
 
     private companion object {
         const val ALIAS = "bot-manager-github-token"
         const val PREF = "github_token"
+        const val PREF_DIAGNOSTICS = "github_diagnostics_token"
     }
 }

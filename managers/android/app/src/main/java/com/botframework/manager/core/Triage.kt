@@ -105,6 +105,11 @@ class Triage(
     private val collector: Collector,
     private val gh: GitHubWrite?,
     private val secrets: List<String>,
+    /**
+     * Client for the bundle calls on the diagnostics repo only (draft release lookup/create,
+     * asset upload/replace), holding the optional separate diagnostics token. Null: [gh].
+     */
+    private val bundleGh: GitHubWrite? = null,
     private val managerVersion: String = MANAGER_VERSION,
     private val log: (String) -> Unit = {},
 ) {
@@ -113,6 +118,7 @@ class Triage(
     val reportedPath: File get() = File(collector.root, REPORTED_FILE)
 
     private fun gh(): GitHubWrite = gh ?: fail("no GitHub client")
+    private fun bundleGh(): GitHubWrite = bundleGh ?: gh()
     private fun bundleRepo(bot: BotConfig) = cfg.diagnosticsRepo ?: bot.repo
     private fun collectedDir(rec: RunRecord) = File(File(File(collector.root, "unknowns"), Util.safeComponent(rec.bot)), Util.safeComponent(rec.runId))
 
@@ -122,7 +128,7 @@ class Triage(
     }
 
     private fun upload(bot: BotConfig, rec: RunRecord): BundleRef {
-        val g = gh()
+        val g = bundleGh()
         val b = buildBundle(rec)
         val repo = bundleRepo(bot)
         val tag = cfg.draftReleaseTag

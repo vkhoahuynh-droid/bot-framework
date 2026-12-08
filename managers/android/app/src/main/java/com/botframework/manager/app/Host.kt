@@ -74,10 +74,9 @@ class Host(private val ctx: Context) {
     fun removeListener(l: () -> Unit) = listeners.remove(l)
     private fun changed() = listeners.forEach { runCatching { it() } }
 
-    /** Appends to the live log. Lines are scrubbed of the token before they are kept. */
+    /** Appends to the live log. Lines are scrubbed of every saved token before they are kept. */
     fun log(line: String) {
-        val token = secrets.token()
-        val clean = Bundles.scrubText(line, listOfNotNull(token))
+        val clean = Bundles.scrubText(line, secrets.allTokens())
         val stamped = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date()) + " " + clean
         synchronized(logLines) {
             logLines.addLast(stamped)
@@ -125,12 +124,15 @@ class Host(private val ctx: Context) {
     fun manager(cfg: ManagerConfig = config()): Manager {
         val token = secrets.token()
         val gh = GitHubClient(cfg.apiBase, token)
+        // Optional separate token for bundle uploads to the diagnostics repo; blank = main token.
+        val diagToken = secrets.diagnosticsToken()
         return Manager(
             dataDir = dataDir,
             config = cfg,
             source = gh,
             github = gh,
-            secrets = listOfNotNull(token),
+            diagnosticsGithub = diagToken?.let { GitHubClient(cfg.apiBase, it) },
+            secrets = listOfNotNull(token, diagToken),
             backends = AndroidBackends(::recordRootProbe),
             device = AndroidDevice(ctx),
             bundled = AndroidBundled(ctx),

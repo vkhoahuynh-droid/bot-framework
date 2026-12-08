@@ -165,6 +165,8 @@ fn fenced_json(v: &serde_json::Value) -> String {
 struct Ctx<'a> {
     cfg: &'a FixLoopConfig,
     gh: Option<&'a dyn GitHubWrite>,
+    /// Client for the bundle calls on the diagnostics repo (falls back to `gh`).
+    bundle_gh: Option<&'a dyn GitHubWrite>,
     secrets: &'a [String],
     collected_root: PathBuf,
 }
@@ -172,6 +174,12 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     fn gh(&self) -> Result<&dyn GitHubWrite, String> {
         self.gh.ok_or_else(|| "no GitHub client".to_string())
+    }
+
+    fn bundle_gh(&self) -> Result<&dyn GitHubWrite, String> {
+        self.bundle_gh
+            .or(self.gh)
+            .ok_or_else(|| "no GitHub client".to_string())
     }
 
     fn bundle_repo<'b>(&'b self, bot: &'b BotConfig) -> &'b str {
@@ -200,7 +208,7 @@ impl Ctx<'_> {
     }
 
     fn upload(&self, bot: &BotConfig, rec: &RunRecord) -> Result<BundleRef, String> {
-        let gh = self.gh()?;
+        let gh = self.bundle_gh()?;
         let b = self.build_bundle(rec)?;
         let repo = self.bundle_repo(bot);
         let tag = &self.cfg.draft_release_tag;
@@ -602,9 +610,28 @@ pub fn report_pending(mgr: &Manager, dry_run: bool) -> Result<Vec<Outcome>, Stri
             mgr.cfg.github_token_env
         ));
     }
+    if let Some(env) = &mgr.cfg.fix_loop.diagnostics_token_env {
+        if !dry_run
+            && !mgr
+                .diagnostics_github
+                .as_deref()
+                .is_some_and(|g| g.has_token())
+        {
+            return Err(format!(
+                "reporting needs the diagnostics token in {env} (contents: write on {}), \
+                 as set by fix_loop.diagnostics_token_env",
+                mgr.cfg
+                    .fix_loop
+                    .diagnostics_repo
+                    .as_deref()
+                    .unwrap_or("the bot repos")
+            ));
+        }
+    }
     let ctx = Ctx {
         cfg: &mgr.cfg.fix_loop,
         gh,
+        bundle_gh: mgr.bundle_github(),
         secrets: &mgr.secrets,
         collected_root: mgr.collector.root().to_path_buf(),
     };
@@ -1205,6 +1232,168 @@ pub mod tests {
             (b.asset_id, b.release_id, b.repo.as_str()),
             (7, 42, "o/diag")
         );
+    }
+
+    const DIAG_TOKEN: &str = "github_pat_DIAGdiagDIAGdiagDIAGdiag0123";
+    const DIAG_CFG: &str = r#"{"bots":[{"name":"fillwords","repo":"o/fillwords"}],
+        "fix_loop":{"enabled":true,"diagnostics_repo":"o/diag",
+                    "diagnostics_token_env":"BOT_MANAGER_DIAGNOSTICS_TOKEN"}}"#;
+
+    /// Puts the diagnostics token in the run's evidence so the bundle must scrub it.
+    fn leak_diag_token(m: &Manager, run_id: &str) {
+        let log = m
+            .collector
+            .root()
+            .join("unknowns")
+            .join("fillwords")
+            .join(run_id)
+            .join("stderr.log");
+        let mut f = fs::OpenOptions::new().append(true).open(log).expect("open");
+        writeln!(f, "[gh] diag {DIAG_TOKEN} raw").expect("w");
+    }
+
+    #[test]
+    fn separate_diagnostics_token_handles_only_bundle_calls() {
+        let t = TempDir::new("triage-diag-token");
+        let main = Arc::new(FakeGitHub::new());
+        let diag = Arc::new(FakeGitHub::new());
+        let m = mgr(&t, DIAG_CFG, &main)
+            .with_diagnostics_github(Box::new(Shared(diag.clone())), vec![DIAG_TOKEN.into()]);
+        assert!(m.secrets.iter().any(|s| s == TOKEN));
+        assert!(
+            m.secrets.iter().any(|s| s == DIAG_TOKEN),
+            "the diagnostics token is always scrubbed"
+        );
+        add_run(&m, "r1", "1.0.0", "stuck", "D1");
+        leak_diag_token(&m, "r1");
+        let out = report_pending(&m, false).expect("report");
+        assert!(matches!(&out[0].action, Action::Opened { .. }), "{out:?}");
+
+        // Bundle calls went to the diagnostics client only.
+        let drafts = diag.drafts.lock().expect("lock").clone();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].0, "o/diag");
+        let uploads = diag.uploads.lock().expect("lock").clone();
+        assert_eq!(uploads.len(), 1);
+        assert!(main.drafts.lock().expect("lock").is_empty());
+        assert!(main.uploads.lock().expect("lock").is_empty());
+        // Issues and labels stayed on the main client.
+        assert_eq!(main.issue_count(), 1);
+        assert_eq!(diag.issue_count(), 0);
+        assert!(diag.labels.lock().expect("lock").is_empty());
+
+        // Neither token leaks into the bundle or the issue.
+        for (n, d) in read_zip(&uploads[0].3) {
+            for tok in [TOKEN, DIAG_TOKEN] {
+                assert!(
+                    !d.windows(tok.len()).any(|w| w == tok.as_bytes()),
+                    "{n} leaks a token"
+                );
+            }
+        }
+        let issues = main.issues.lock().expect("lock").clone();
+        let body = issues[0].issue.body.clone().expect("body");
+        assert!(!body.contains(DIAG_TOKEN) && !issues[0].title.contains(DIAG_TOKEN));
+    }
+
+    #[test]
+    fn without_diagnostics_token_env_bundles_use_the_main_client() {
+        let t = TempDir::new("triage-diag-fallback");
+        let main = Arc::new(FakeGitHub::new());
+        let m = mgr(&t, CFG, &main);
+        assert!(m.diagnostics_github.is_none());
+        add_run(&m, "r1", "1.0.0", "stuck", "D1");
+        report_pending(&m, false).expect("report");
+        assert_eq!(main.uploads.lock().expect("lock").len(), 1);
+        assert_eq!(main.drafts.lock().expect("lock")[0].0, "o/diag");
+        assert_eq!(main.issue_count(), 1);
+    }
+
+    #[test]
+    fn configured_but_missing_diagnostics_token_is_a_clear_error() {
+        let t = TempDir::new("triage-diag-missing");
+        let main = Arc::new(FakeGitHub::new());
+        let m = mgr(&t, DIAG_CFG, &main);
+        add_run(&m, "r1", "1.0.0", "stuck", "D1");
+        let err = report_pending(&m, false).expect_err("needs the diagnostics token");
+        assert!(err.contains("BOT_MANAGER_DIAGNOSTICS_TOKEN"), "{err}");
+        assert!(err.contains("o/diag"), "{err}");
+        assert_eq!(main.issue_count(), 0, "nothing was sent");
+        assert!(main.uploads.lock().expect("lock").is_empty());
+        // A dry run still works without it.
+        assert_eq!(report_pending(&m, true).expect("dry").len(), 1);
+        // A diagnostics client without a token is not enough either.
+        let m2 = mgr(&t, DIAG_CFG, &main)
+            .with_diagnostics_github(Box::new(Shared(Arc::new(FakeGitHub::default()))), vec![]);
+        assert!(report_pending(&m2, false).is_err());
+    }
+
+    #[test]
+    fn separate_diagnostics_token_over_http_goes_only_to_the_diagnostics_repo() {
+        use crate::release::GitHubClient;
+        use crate::util::testutil::http_stub;
+        let (base, seen) = http_stub(Box::new(|r| match (r.method.as_str(), r.path.as_str()) {
+            ("GET", p) if p.starts_with("/repos/o/fillwords/issues?") => (200, "[]".into()),
+            ("POST", "/repos/o/fillwords/labels") => (201, "{}".into()),
+            ("GET", p) if p.starts_with("/repos/o/diag/releases?") => (200, "[]".into()),
+            ("POST", "/repos/o/diag/releases") => (
+                201,
+                r#"{"id":42,"tag_name":"diagnostics","draft":true,"assets":[]}"#.into(),
+            ),
+            ("POST", p) if p.starts_with("/repos/o/diag/releases/42/assets?name=") => (
+                201,
+                format!(
+                    r#"{{"id":7,"name":"fillwords-r1.zip","size":{}}}"#,
+                    r.body.len()
+                ),
+            ),
+            ("POST", "/repos/o/fillwords/issues") => (
+                201,
+                r#"{"number":3,"html_url":"https://github.com/o/fillwords/issues/3"}"#.into(),
+            ),
+            _ => (404, r#"{"message":"Not Found"}"#.into()),
+        }));
+        let t = TempDir::new("triage-diag-http");
+        let mut cfg = Config::parse(DIAG_CFG).expect("cfg");
+        cfg.data_dir = Some(t.path().join("data"));
+        cfg.api_base = base.clone();
+        let main = GitHubClient::new(&base, Some(TOKEN.into())).expect("client");
+        let diag = GitHubClient::new(&base, Some(DIAG_TOKEN.into())).expect("diag client");
+        let m = Manager::new(
+            cfg,
+            Box::new(FakeAdb::new(&[])),
+            Box::new(FakeSource::default()),
+        )
+        .with_github(Box::new(main), vec![TOKEN.to_string()])
+        .with_diagnostics_github(Box::new(diag), vec![DIAG_TOKEN.to_string()]);
+        add_run(&m, "r1", "1.0.0", "stuck", "D1");
+        leak_diag_token(&m, "r1");
+        let out = report_pending(&m, false).expect("report");
+        assert!(
+            matches!(&out[0].action, Action::Opened { issue: 3, .. }),
+            "{out:?}"
+        );
+        let reqs = seen.lock().expect("lock").clone();
+        assert_eq!(reqs.len(), 6, "issues, 1 label, 3 bundle calls, issue");
+        let bearer = |tok: &str| format!("authorization: bearer {}", tok.to_ascii_lowercase());
+        for r in &reqs {
+            let (want, other) = if r.path.starts_with("/repos/o/diag/") {
+                (DIAG_TOKEN, TOKEN)
+            } else {
+                assert!(r.path.starts_with("/repos/o/fillwords/"), "{}", r.path);
+                (TOKEN, DIAG_TOKEN)
+            };
+            assert!(r.head.contains(&bearer(want)), "{} {}", r.method, r.path);
+            assert!(!r.head.contains(&bearer(other)), "{} {}", r.method, r.path);
+            for tok in [TOKEN, DIAG_TOKEN] {
+                assert!(
+                    !r.body.windows(tok.len()).any(|w| w == tok.as_bytes()),
+                    "{} {} body leaks a token",
+                    r.method,
+                    r.path
+                );
+            }
+        }
     }
 
     #[test]

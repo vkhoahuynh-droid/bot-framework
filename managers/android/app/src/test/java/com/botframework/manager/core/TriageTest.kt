@@ -36,15 +36,22 @@ class TriageTest {
         assertEquals("```@<", Json.parseObject(fenced)["x"])
     }
 
-    private class Env(val dir: File, val gh: FakeGitHub = FakeGitHub(), diag: String? = "o/bot-diagnostics", window: Long = 86_400) {
+    private class Env(
+        val dir: File,
+        val gh: FakeGitHub = FakeGitHub(),
+        diag: String? = "o/bot-diagnostics",
+        window: Long = 86_400,
+        val diagGh: FakeGitHub? = null,
+        secrets: List<String> = listOf(TOKEN),
+    ) {
         val cfg = ManagerConfig(bots = listOf(botConfig(channel = Channel.BETA)), fixLoop = FixLoopConfig(enabled = true, diagnosticsRepo = diag, dedupWindowSecs = window))
         val collector = Collector(dir)
-        val triage = Triage(cfg, collector, gh, listOf(TOKEN))
+        val triage = Triage(cfg, collector, gh, secrets, bundleGh = diagGh)
 
         fun add(r: RunRecord) {
             val d = File(collector.root, "unknowns/fillwords/${r.runId}")
             File(d, "unknown").mkdirs()
-            File(d, "stderr.log").writeText("[bot] token $TOKEN\n")
+            File(d, "stderr.log").writeText("[bot] token $TOKEN\n[gh] diag $DIAG_TOKEN\n")
             File(d, "unknown/1_unknown_screen.png").writeText("png")
             collector.root.mkdirs()
             collector.historyPath.appendText(Json.stringify(r.copy(collectedDir = d.path)) + "\n")
@@ -156,5 +163,52 @@ class TriageTest {
         } catch (ex: ManagerException) {
             assertTrue(ex.text.contains("token"))
         }
+    }
+
+    @Test
+    fun separateDiagnosticsTokenHandlesOnlyBundleCalls() {
+        val diag = FakeGitHub()
+        val e = Env(tempDir("triage-diag-token"), diagGh = diag, secrets = listOf(TOKEN, DIAG_TOKEN))
+        e.add(rec("r1").copy(fatalError = "stuck: saw $DIAG_TOKEN"))
+        assertTrue(e.triage.reportPending(false).single().action is TriageAction.Opened)
+        // Draft release and upload went to the diagnostics client only.
+        val (bundleRepo, name, bytes) = diag.uploads.single()
+        assertEquals("o/bot-diagnostics" to "fillwords-r1.zip", bundleRepo to name)
+        assertEquals("diagnostics", diag.drafts.single().tagName)
+        assertTrue(e.gh.uploads.isEmpty() && e.gh.drafts.isEmpty())
+        // Labels and the issue stayed on the main client.
+        assertEquals(1, e.gh.issues.size)
+        assertTrue(diag.issues.isEmpty() && diag.labels.isEmpty())
+        // Neither token leaks into the bundle or the issue.
+        val text = String(bytes, Charsets.ISO_8859_1)
+        assertFalse("bundle leaks the main token", text.contains(TOKEN))
+        assertFalse("bundle leaks the diagnostics token", text.contains(DIAG_TOKEN))
+        val (_, issue, title) = e.gh.issues.single()
+        assertFalse(issue.body!!.contains(DIAG_TOKEN) || title.contains(DIAG_TOKEN))
+        assertTrue(issue.body!!.contains("REDACTED"))
+    }
+
+    @Test
+    fun withoutDiagnosticsTokenBundlesUseTheMainClient() {
+        val e = Env(tempDir("triage-diag-fallback"))
+        e.add(rec("r1"))
+        assertTrue(e.triage.reportPending(false).single().action is TriageAction.Opened)
+        assertEquals("o/bot-diagnostics", e.gh.uploads.single().first)
+        assertEquals(1, e.gh.drafts.size)
+        assertEquals(1, e.gh.issues.size)
+    }
+
+    @Test
+    fun scrubberRedactsTheDiagnosticsToken() {
+        val s = Triage.mdSafe("auth $DIAG_TOKEN", listOf(TOKEN, DIAG_TOKEN), 200)
+        assertFalse(s.contains(DIAG_TOKEN))
+        val raw = "x${DIAG_TOKEN}y".toByteArray()
+        assertFalse(String(Bundles.scrub(raw, listOf(DIAG_TOKEN), false), Charsets.ISO_8859_1).contains(DIAG_TOKEN))
+        // Binary files lose only listed secrets, so the diagnostics token must be in the list.
+        assertTrue(String(Bundles.scrub(raw, listOf(TOKEN), false), Charsets.ISO_8859_1).contains(DIAG_TOKEN))
+    }
+
+    private companion object {
+        const val DIAG_TOKEN = "github_pat_DIAGdiagDIAGdiagDIAGdiag0123"
     }
 }

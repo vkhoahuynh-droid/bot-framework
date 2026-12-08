@@ -39,7 +39,10 @@ pub struct Manager {
     pub source: Box<dyn ReleaseSource>,
     /// GitHub writes for the fix loop (bundles and issues). `None` until `with_github`.
     pub github: Option<Box<dyn GitHubWrite>>,
-    /// Values scrubbed from diagnostic bundles and issue text (the GitHub token).
+    /// Separate client for the bundle calls on the diagnostics repo (draft release, asset
+    /// upload), set when `fix_loop.diagnostics_token_env` holds a token. `None`: `github`.
+    pub diagnostics_github: Option<Box<dyn GitHubWrite>>,
+    /// Values scrubbed from diagnostic bundles and issue text (every GitHub token).
     pub secrets: Vec<String>,
     /// One fix-loop report pass at a time.
     pub report_lock: Mutex<()>,
@@ -107,6 +110,7 @@ impl Manager {
             ios,
             source,
             github: None,
+            diagnostics_github: None,
             secrets: Vec::new(),
             report_lock: Mutex::new(()),
         }
@@ -120,8 +124,34 @@ impl Manager {
 
     pub fn with_github(mut self, github: Box<dyn GitHubWrite>, secrets: Vec<String>) -> Self {
         self.github = Some(github);
-        self.secrets = secrets.into_iter().filter(|s| !s.is_empty()).collect();
+        self.add_secrets(secrets);
         self
+    }
+
+    /// The client for diagnostics-repo bundle calls only, and its token (always scrubbed).
+    pub fn with_diagnostics_github(
+        mut self,
+        github: Box<dyn GitHubWrite>,
+        secrets: Vec<String>,
+    ) -> Self {
+        self.diagnostics_github = Some(github);
+        self.add_secrets(secrets);
+        self
+    }
+
+    /// The client for bundle uploads: the diagnostics client when set, else the main one.
+    pub fn bundle_github(&self) -> Option<&dyn GitHubWrite> {
+        self.diagnostics_github
+            .as_deref()
+            .or(self.github.as_deref())
+    }
+
+    fn add_secrets(&mut self, secrets: Vec<String>) {
+        for s in secrets {
+            if !s.is_empty() && !self.secrets.contains(&s) {
+                self.secrets.push(s);
+            }
+        }
     }
 
     /// Installs the newest release for every channel a bot uses. Returns false on any failure.

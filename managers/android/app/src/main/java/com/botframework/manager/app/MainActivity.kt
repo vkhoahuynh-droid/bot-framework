@@ -378,7 +378,7 @@ class MainActivity : Activity() {
         card {
             heading("GitHub token")
             label(if (host.secrets.hasToken()) "A token is saved (it is never shown again)." else "No token saved. Private bot repos and the fix loop need one.")
-            label("Fine-grained token: Contents read + Issues write on the bot repos, Contents write on the diagnostics repo only.", small = true)
+            label("Fine-grained token: Contents read + Issues write on the bot repos. Add Contents write on the diagnostics repo only if you leave the diagnostics token below empty.", small = true)
             val tokenField = field("", "github_pat_…", password = true)
             row(
                 button("Save token", Kind.PRIMARY) {
@@ -393,6 +393,30 @@ class MainActivity : Activity() {
                     }
                 },
                 button("Clear token", Kind.DANGER) { host.secrets.clear(); toast("Token cleared"); render() },
+            )
+        }
+
+        card {
+            heading("Diagnostics GitHub token (optional)")
+            label(
+                if (host.secrets.hasDiagnosticsToken()) "A diagnostics token is saved (it is never shown again). Bundle uploads use it."
+                else "None saved: bundle uploads use the main token above.",
+            )
+            label("Fine-grained token for the diagnostics repo only: Contents read + write. Used only for the diagnostic bundle draft release; issues and sync keep using the main token.", small = true)
+            val diagField = field("", "github_pat_…", password = true)
+            row(
+                button("Save diagnostics token", Kind.PRIMARY) {
+                    val t = diagField.text.toString()
+                    diagField.setText("")
+                    if (t.isBlank()) toast("Enter a token first") else {
+                        host.secrets.setDiagnosticsToken(t)
+                        toast("Diagnostics token saved")
+                        render()
+                    }
+                },
+                button("Clear diagnostics token", Kind.DANGER) {
+                    host.secrets.clearDiagnosticsToken(); toast("Diagnostics token cleared"); render()
+                },
             )
         }
 

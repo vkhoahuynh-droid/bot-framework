@@ -62,10 +62,15 @@ class Manager(
     private val log: (String) -> Unit = {},
     /** Lists the token's repositories for [discoverBots] (the GitHub client; null in setups without one). */
     private val repos: RepoLister? = null,
+    /**
+     * Client with the optional separate diagnostics token, used only for bundle uploads to the
+     * diagnostics repo; null falls back to [github]. Its token must also be in [secrets].
+     */
+    private val diagnosticsGithub: GitHubWrite? = null,
 ) {
     val store = Store(dataDir, MANAGER_VERSION, config.healthCheck)
     val collector = Collector(dataDir)
-    val triage = Triage(config, collector, github, secrets, MANAGER_VERSION) { log("[triage] $it") }
+    val triage = Triage(config, collector, github, secrets, bundleGh = diagnosticsGithub, managerVersion = MANAGER_VERSION) { log("[triage] $it") }
 
     /** Installs the newest release of each enabled `release` bot. Returns (bot, message, ok). */
     fun sync(only: String? = null): List<Triple<String, String, Boolean>> {

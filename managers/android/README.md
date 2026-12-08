@@ -65,6 +65,7 @@ No JSON editing is needed for normal use:
 
 The Settings tab holds:
 - the GitHub token (masked; stored encrypted) and **Discover & Sync**;
+- an optional **Diagnostics GitHub token** (masked; stored encrypted; **Save diagnostics token** / **Clear diagnostics token**). When saved, it is used only for the diagnostic-bundle calls on the diagnostics repo (draft release lookup/create, asset upload/replace); sync, discovery, labels and issues keep using the main token. Left empty, the main token does everything, as before. A fine-grained PAT has one permission set for all its repos, so this lets the main token cover the bot repos only (Contents: Read-only, Issues: Read and write) and the diagnostics token the diagnostics repo only (Contents: Read and write);
 - one form per bot: **Enabled**, **Channel** (`stable`/`beta`), **Max levels**, **Target level (stop at)**, **Save** and **Remove**;
 - **Add a bot by repository**, for a repo discovery does not see;
 - the runner: su path, backend, allow-untested-version, sync before a manual run, default max levels, schedule interval, fix-loop switch and diagnostics repo;
@@ -112,7 +113,7 @@ Example for Fillwords on a rooted MuMu instance:
 ## Using the app
 
 - **Dashboard.** Shows the root and Shizuku badges with the **Check root & Shizuku** probe button. When Shizuku is running but not yet allowed, it also shows **Grant Shizuku permission**. Below that is the runner card: status, **Sync all**, **Run all now**, **Stop** and **Scheduler on/off**, plus the pending-triage count with **Report now** (needs the fix loop on) and **Dry run**. With no bots configured, a **Get started** card shows the two steps (token in Settings, then **Discover & Sync**); otherwise the runner card has **Discover bots**. Each bot gets a card with its channel, a `Target: Lv N` pill when a target level is set, the last completed in-game level, current and previous version, health, quarantined versions, and the buttons **Sync**, **Run**, **Stop**, **Rollback** and **Unquarantine**, plus **Settings**, which opens that bot's form (enabled, channel, levels, limits) in the card. With `sync_before_run` on (the default), **Run** and **Run all now** sync first; the log shows `[sync] before run: ...`.
-- **Logs & Runs.** Recent runs (outcome, version, levels, last completed in-game level from `level_done.label`, triage reason, issue link) and the live log. Log lines are scrubbed of the token before they are kept.
+- **Logs & Runs.** Recent runs (outcome, version, levels, last completed in-game level from `level_done.label`, triage reason, issue link) and the live log. Log lines are scrubbed of every saved token before they are kept.
 - **Settings.** See above.
 
 All work runs in `BotService`, a foreground service (type `specialUse`) on one worker thread. It shows a notification with a **Stop** action and holds a partial WakeLock while it works. With the scheduler on, it ticks every 30 s: it polls for releases every `poll_interval_secs` and runs a pass over the enabled bots every `schedule_interval_minutes`. A boot receiver restarts the scheduler if it was on.
@@ -136,12 +137,12 @@ Issue metadata has the same schema 1 fields as Windows, plus `"manager": "androi
 
 ## Security
 
-- The token is stored with AES-GCM under an Android Keystore key and is never written to `config.json`. App backup is disabled (`allowBackup=false`). The token is scrubbed from the live log, bundles and issue text.
-- The token is sent only to `api_base` and its upload host. Redirects are followed by hand, and the redirect to release storage gets no token.
+- Both tokens (main and optional diagnostics) are stored with AES-GCM under an Android Keystore key and are never written to `config.json`. App backup is disabled (`allowBackup=false`). Every saved token is scrubbed from the live log, bundles and issue text.
+- Tokens are sent only to `api_base` and its upload host; the diagnostics token only for requests on the diagnostics repo. Redirects are followed by hand, and the redirect to release storage gets no token.
 - Manifest file names with `/`, `\`, `..`, `:` or control characters are rejected before anything is downloaded. Downloads are capped at the manifest size and hashed before they are staged. A tampered file stops the sync, and the current version stays active.
 - Pulled artifacts must have safe names, and their size is capped.
 - Everything under `/data/local/tmp/bot-manager/` is readable by shell. That is why the device copy is re-hashed before every run.
-- Token scopes are in `protocols/fix-loop.md`: bot repos need Contents read and Issues write; only the diagnostics repo needs Contents write.
+- Token scopes are in `protocols/fix-loop.md`: bot repos need Contents read and Issues write; only the diagnostics repo needs Contents write (held by the diagnostics token when one is saved).
 
 ## Not verified live yet
 

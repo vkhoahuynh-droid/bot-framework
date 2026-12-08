@@ -233,6 +233,10 @@ pub struct FixLoopConfig {
     /// `owner/repo` that receives the bundles in a draft release. When unset, the bot's own
     /// repo is used (that needs `contents: write` on the bot repo; see `protocols/fix-loop.md`).
     pub diagnostics_repo: Option<String>,
+    /// Name of the environment variable holding a separate token used only for the bundle
+    /// calls on the diagnostics repo (draft release lookup/create, asset upload/delete). Lets
+    /// the main token stay read-only on code. Unset: the main `github_token_env` token is used.
+    pub diagnostics_token_env: Option<String>,
     pub draft_release_tag: String,
     /// Labels for new issues. The first one is the queue label the fix loop polls.
     pub issue_labels: Vec<String>,
@@ -246,6 +250,7 @@ impl Default for FixLoopConfig {
         FixLoopConfig {
             enabled: false,
             diagnostics_repo: None,
+            diagnostics_token_env: None,
             draft_release_tag: "diagnostics".into(),
             issue_labels: vec!["bot-failure".into()],
             dedup_window_secs: 86_400,
@@ -666,12 +671,7 @@ impl Config {
         if self.adb_path.trim().is_empty() {
             errors.push("adb_path is empty".to_string());
         }
-        if self.github_token_env.is_empty()
-            || !self
-                .github_token_env
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
+        if !is_env_name(&self.github_token_env) {
             errors.push("github_token_env must be an environment variable name".into());
         }
         if self.max_parallel_devices == 0 {
@@ -781,6 +781,13 @@ impl FixLoopConfig {
                 errors.push("fix_loop.diagnostics_repo must be owner/repo".into());
             }
         }
+        if let Some(e) = &self.diagnostics_token_env {
+            if !is_env_name(e) {
+                errors.push(
+                    "fix_loop.diagnostics_token_env must be an environment variable name".into(),
+                );
+            }
+        }
         let t = &self.draft_release_tag;
         if t.is_empty()
             || t.len() > 100
@@ -871,6 +878,11 @@ pub fn is_safe_su(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.'))
+}
+
+/// An environment variable name (never a token value): `[A-Za-z0-9_]+`.
+fn is_env_name(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn is_repo(s: &str) -> bool {
@@ -1096,6 +1108,10 @@ mod tests {
             "the example ships with the fix loop off"
         );
         assert!(cfg.fix_loop.diagnostics_repo.is_some());
+        assert_eq!(
+            cfg.fix_loop.diagnostics_token_env, None,
+            "the example falls back to the main token"
+        );
         assert_eq!(cfg.health_check, HealthCheckConfig::default());
         assert_eq!(fw.target_level, Some(0), "0 in the example means no target");
         assert!(!cfg.ios.enabled, "the example ships with iOS off");
@@ -1250,9 +1266,34 @@ mod tests {
         .expect("cfg");
         assert!(cfg.fix_loop.enabled);
         assert_eq!(cfg.fix_loop.diagnostics_repo.as_deref(), Some("o/diag"));
+        assert_eq!(
+            cfg.fix_loop.diagnostics_token_env, None,
+            "no separate token by default"
+        );
         assert_eq!(cfg.fix_loop.issue_labels, vec!["bot-failure"]);
         assert_eq!(cfg.health_check.max_failures_before_rollback, 3);
         assert_eq!(cfg.health_check.min_success_runs, 1);
+    }
+
+    #[test]
+    fn diagnostics_token_env_parses_and_is_validated() {
+        let base = r#"{"bots":[{"name":"a","repo":"o/a"}],"fix_loop":"#;
+        let cfg = Config::parse(&format!(
+            r#"{base}{{"enabled":true,"diagnostics_repo":"o/diag","diagnostics_token_env":"BOT_MANAGER_DIAGNOSTICS_TOKEN"}}}}"#
+        ))
+        .expect("cfg");
+        assert_eq!(
+            cfg.fix_loop.diagnostics_token_env.as_deref(),
+            Some("BOT_MANAGER_DIAGNOSTICS_TOKEN")
+        );
+        let null = Config::parse(&format!(r#"{base}{{"diagnostics_token_env":null}}}}"#))
+            .expect("null means unset");
+        assert_eq!(null.fix_loop.diagnostics_token_env, None);
+        for bad in [r#""""#, r#""ghp_x y""#, r#""A-B""#] {
+            let text = format!(r#"{base}{{"diagnostics_token_env":{bad}}}}}"#);
+            let err = Config::parse(&text).expect_err(&text);
+            assert!(err.contains("diagnostics_token_env"), "{text}: {err}");
+        }
     }
 
     #[test]

@@ -158,9 +158,28 @@ fn build_manager(cfg: Config) -> Result<Manager, String> {
     }
     let secrets: Vec<String> = token.iter().cloned().collect();
     let client = GitHubClient::new(&cfg.api_base, token)?;
+    let diagnostics = match &cfg.fix_loop.diagnostics_token_env {
+        None => None,
+        Some(env) => {
+            let t = std::env::var(env).ok().filter(|t| !t.trim().is_empty());
+            if t.is_none() && cfg.fix_loop.enabled {
+                log!(
+                    "github",
+                    "{env} (fix_loop.diagnostics_token_env) is not set; diagnostic bundles \
+                     cannot be uploaded and reporting will fail until it is"
+                );
+            }
+            t
+        }
+    };
     let adb = AdbExe::new(util::resolve_program(&cfg.adb_path));
-    Ok(Manager::new(cfg, Box::new(adb), Box::new(client.clone()))
-        .with_github(Box::new(client), secrets))
+    let mut mgr = Manager::new(cfg, Box::new(adb), Box::new(client.clone()))
+        .with_github(Box::new(client), secrets);
+    if let Some(t) = diagnostics {
+        let diag = GitHubClient::new(&mgr.cfg.api_base, Some(t.clone()))?;
+        mgr = mgr.with_diagnostics_github(Box::new(diag), vec![t]);
+    }
+    Ok(mgr)
 }
 
 /// Channel from `--channel`, or the bot's configured channel.

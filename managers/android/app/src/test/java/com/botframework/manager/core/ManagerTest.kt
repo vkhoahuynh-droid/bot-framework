@@ -143,6 +143,24 @@ class ManagerTest {
     }
 
     @Test
+    fun diagnosticsClientIsWiredToBundleUploadsOnly() {
+        val e = Env("mgr-diag-token", bot(0, "ok", unknown = "unknown_screen"))
+        e.publish("1.0.0", "2026-12-01T00:00:00Z")
+        val diag = FakeGitHub()
+        val mgr = Manager(
+            File(e.dir, "data"), e.cfg, e.src, e.gh, listOf(TOKEN, "github_pat_DIAGdiagDIAGdiagDIAGdiag0123"),
+            { _, _ -> Backend(e.device, "/system/xbin/mu_bak") },
+            FakeDevice(), diagnosticsGithub = diag,
+        )
+        mgr.sync()
+        mgr.runOnce(null, AtomicBoolean(false))
+        assertEquals("o/diag", diag.uploads.single().first)
+        assertTrue(e.gh.uploads.isEmpty() && e.gh.drafts.isEmpty())
+        assertEquals(1, e.gh.issues.size)
+        assertTrue(diag.issues.isEmpty())
+    }
+
+    @Test
     fun spawnFailuresAndNoBackendAreHandled() {
         val e = Env("mgr-spawn", { _, _ -> throw ManagerException("cannot start su") })
         e.publish("1.0.0", "2026-12-01T00:00:00Z")

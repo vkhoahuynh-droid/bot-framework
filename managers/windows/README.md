@@ -43,6 +43,7 @@ Copy `manager.example.json` to `manager.json` (gitignored) and edit it. Pass it 
 | --- | --- | --- |
 | `enabled` | `false` | Report triaged runs after `run-once`, during `daemon`, and through `report-triage`. |
 | `diagnostics_repo` | bot repo | `owner/repo` whose draft release holds the bundles. Set it, so the token needs Contents: write only on this private repo and not on the bot repos. |
+| `diagnostics_token_env` | unset (`null`) | Name of an environment variable (for example `BOT_MANAGER_DIAGNOSTICS_TOKEN`) holding a second token used **only** for the bundle calls on `diagnostics_repo`: draft-release lookup/create and asset upload/replace. Sync, discovery, labels and issues keep using `github_token_env`. Needed because a fine-grained PAT has one permission set for all its repos: give the main token the bot repos only (Contents: Read-only, Issues: Read and write) and this one the diagnostics repo only (Contents: Read and write). Unset: the main token does everything, as before. When set but the variable is empty or missing, the daemon logs it at start and a non-dry `report-triage` pass fails with an error naming the variable. Both tokens are scrubbed from bundles, issue text and logs. |
 | `draft_release_tag` | `diagnostics` | Tag of that draft release. It is created on first use. |
 | `issue_labels` | `["bot-failure"]` | Labels for new issues; missing ones are created. The first is the queue label used for dedup and by the fix-loop task. |
 | `dedup_window_secs` | `86400` | Per fingerprint: no second issue, and at most one occurrence comment, within this window. |
@@ -176,7 +177,7 @@ Data layout:
 ## Security
 
 - The token is read from the environment once and redacted from `Debug` output. It is never logged or written to disk, and it is sent only to the GitHub API host and its upload host (`uploads.github.com`). The redirect to release storage gets no token.
-- Token scopes are in `protocols/fix-loop.md`. Bot repos need Contents: read and Issues: write. Only the diagnostics repo needs Contents: write.
-- Bundles and issue text are scrubbed of the token. Bot-provided text in issues is sanitized: no mentions, HTML or code-fence breaks.
+- Token scopes are in `protocols/fix-loop.md`. Bot repos need Contents: read and Issues: write. Only the diagnostics repo needs Contents: write; with `fix_loop.diagnostics_token_env` that write access lives in a separate token that never touches the bot repos.
+- Bundles and issue text are scrubbed of every configured token (main and diagnostics). Bot-provided text in issues is sanitized: no mentions, HTML or code-fence breaks.
 - A manifest whose file names contain `/`, `\`, `..` or a drive letter is rejected before anything is downloaded.
 - Downloads are capped at the manifest size and hashed before they can run. A tampered or truncated file stops the sync, and the current version stays active.

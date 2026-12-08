@@ -46,6 +46,7 @@
   "fix_loop": {
     "enabled": false,
     "diagnostics_repo": "vkhoahuynh-droid/bot-diagnostics",
+    "diagnostics_token_env": null,
     "draft_release_tag": "diagnostics",
     "issue_labels": ["bot-failure"],
     "dedup_window_secs": 86400,
