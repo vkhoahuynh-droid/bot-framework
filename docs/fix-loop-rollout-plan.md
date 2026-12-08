@@ -62,7 +62,7 @@ Status: done 2026-12-08 (`4500f62`). `vkhoahuynh-droid/bot-diagnostics` created 
 
 Acceptance: one real issue + bundle from each manager, scrubbed, test issues closed, configs restored.
 
-Status: not started.
+Status: done 2026-12-08. Windows manager (`manager.json` gitignored, `0.2.0-beta.11`) opened #1 + bundle `fillwords-20261208-124730-288-000000.zip`; Orbit (MuMu `127.0.0.1:16480`, APK `4500f62` also installed on `ZL832839WV`) opened #2 + bundle `fillwords-20261208-155328-930-000000.zip`. Both verified scrubbed (0 token hits), deduped (`occurrences: 2`), configs restored, issues commented "pipeline test" and closed; `diagnostics` release remains `draft: true`. Remaining user step on physical phone `ZL832839WV`: enter tokens/settings in Orbit Settings.
 
 ## Phase 4 — The fix-loop agent
 
