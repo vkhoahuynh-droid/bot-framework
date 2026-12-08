@@ -161,6 +161,65 @@ class ManagerTest {
     }
 
     @Test
+    fun syncBeforeRunInstallsNewReleasesAndNeverBlocksTheRun() {
+        val e = Env("mgr-prerun", bot(0, "ok"))
+        e.publish("1.0.0", "2026-12-01T00:00:00Z")
+        // Nothing installed yet: the pre-run sync installs 1.0.0 and the run uses it.
+        e.mgr.syncBeforeRun("fillwords")
+        assertTrue(e.logs.toString(), e.logs.contains("[sync] before run: fillwords"))
+        assertEquals("1.0.0", e.mgr.store.installed("fillwords", Channel.STABLE).version)
+        assertEquals("1.0.0", e.mgr.runOnce("fillwords", AtomicBoolean(false)).single().version)
+
+        // A tampered release is refused: logged, and the run continues on the installed version.
+        e.publish("1.1.0", "2026-12-02T00:00:00Z")
+        e.src.setBlob("v1.1.0", "fillwords-1.1.0-android-aarch64", "evil".toByteArray())
+        e.logs.clear()
+        e.mgr.syncBeforeRun(null)
+        assertTrue(e.logs.toString(), e.logs.contains("[sync] before run: all enabled bots"))
+        assertTrue(e.logs.toString(), e.logs.any { it.startsWith("[sync] fillwords: FAILED") })
+        assertTrue(e.logs.toString(), e.logs.any { it.contains("continuing with the installed version for fillwords") })
+        assertEquals("1.0.0", e.mgr.runOnce(null, AtomicBoolean(false)).single().version)
+
+        // A source that throws anything (no network, unexpected error) never escapes.
+        val boom = object : ReleaseSource {
+            override fun listReleases(repo: String): List<Release> = throw IllegalStateException("no network")
+            override fun download(repo: String, asset: ReleaseAsset, out: java.io.OutputStream, maxBytes: Long): Long = throw IllegalStateException("no network")
+        }
+        val logs = mutableListOf<String>()
+        val offline = Manager(File(e.dir, "data"), e.cfg, boom, e.gh, listOf(TOKEN), { _, _ -> Backend(e.device, "su") }, FakeDevice(), log = { logs += it })
+        offline.syncBeforeRun(null)
+        assertTrue(logs.toString(), logs.any { it.contains("continuing with the installed version") })
+        assertEquals("1.0.0", offline.store.installed("fillwords", Channel.STABLE).version)
+
+        // Off: no sync at all.
+        val quiet = mutableListOf<String>()
+        val off = Manager(File(e.dir, "data"), e.cfg.copy(syncBeforeRun = false), boom, e.gh, listOf(TOKEN), { _, _ -> null }, FakeDevice(), log = { quiet += it })
+        off.syncBeforeRun(null)
+        assertTrue(quiet.toString(), quiet.isEmpty())
+    }
+
+    @Test
+    fun syncBeforeRunRespectsQuarantine() {
+        val e = Env("mgr-prerun-q", bot(0, "ok"))
+        e.publish("1.0.0", "2026-12-01T00:00:00Z")
+        e.mgr.sync()
+        e.mgr.runOnce(null, AtomicBoolean(false)) // 1.0.0 healthy
+        e.publish("1.1.0", "2026-12-02T00:00:00Z")
+        e.mgr.sync()
+        val broken = Manager(
+            File(e.dir, "data"), e.cfg, e.src, e.gh, listOf(TOKEN),
+            { _, _ -> Backend(LocalDevice(File(e.dir, "device"), BackendKind.ROOT, bot(4, "stuck")), "su") },
+            FakeDevice(),
+        )
+        broken.runOnce(null, AtomicBoolean(false))
+        assertTrue(broken.runOnce(null, AtomicBoolean(false)).single().autoRolledBack)
+        e.logs.clear()
+        e.mgr.syncBeforeRun(null)
+        assertTrue(e.logs.toString(), e.logs.any { it.contains("1.1.0 is quarantined") })
+        assertEquals("1.0.0", e.mgr.store.installed("fillwords", Channel.STABLE).version)
+    }
+
+    @Test
     fun runIdsAreSortableAndUnique() {
         val ids = (0 until 50).map { Manager.newRunId() }
         assertEquals(ids.toSet().size, ids.size)

@@ -99,18 +99,19 @@ class BotService : Service() {
         }
         if (now - host.lastPassTs >= cfg.scheduleIntervalMinutes * 60_000) {
             host.lastPassTs = now
-            enqueue(TASK_RUN, null, null)
+            // The scheduler already syncs every poll_interval_secs, so its passes skip the pre-run sync.
+            enqueue(TASK_RUN, null, null, scheduled = true)
         }
     }
 
     @Synchronized
-    private fun enqueue(task: String, bot: String?, channel: String?) {
+    private fun enqueue(task: String, bot: String?, channel: String?, scheduled: Boolean = false) {
         pending++
         val gen = generation
         worker.execute {
             try {
                 // Stop drops everything queued before it.
-                if (gen == generation) runTask(task, bot, channel)
+                if (gen == generation) runTask(task, bot, channel, scheduled)
             } catch (e: Throwable) {
                 host.log("[service] $task failed: ${e.text}")
             } finally {
@@ -122,7 +123,7 @@ class BotService : Service() {
         }
     }
 
-    private fun runTask(task: String, bot: String?, channel: String?) {
+    private fun runTask(task: String, bot: String?, channel: String?, scheduled: Boolean) {
         val cfg = host.config()
         val mgr = host.manager(cfg)
         // Per-bot limits can exceed the global one, and "run all" runs the enabled bots back to back.
@@ -138,6 +139,11 @@ class BotService : Service() {
                 TASK_DISCOVER -> discoverAndSync(mgr)
                 TASK_RUN -> {
                     host.cancel.set(false)
+                    // A manual Run picks up a published fix first (best effort; never blocks the run).
+                    if (!scheduled && cfg.syncBeforeRun) {
+                        status("Syncing before run")
+                        mgr.syncBeforeRun(bot)
+                    }
                     status(if (bot != null) "Running $bot" else "Running all bots")
                     // Floating panel state for the bot running now (worker thread only).
                     var panel: OverlayState? = bot?.let { startPanel(cfg, it) }

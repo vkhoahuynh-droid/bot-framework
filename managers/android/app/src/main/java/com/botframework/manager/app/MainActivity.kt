@@ -441,6 +441,7 @@ class MainActivity : Activity() {
             label("su path override (tried first; MuMu: /system/xbin/mu_bak)", small = true)
             val suField = field(cfg.suPath ?: "", "/system/xbin/mu_bak")
             val untested = check("Allow untested game versions (--allow-untested-version)", cfg.allowUntestedVersion)
+            val syncFirst = check("Sync before a manual Run (picks up published fixes)", cfg.syncBeforeRun)
             label("Max levels per run (empty = no limit)", small = true)
             val maxLevels = field(cfg.maxLevels?.toString() ?: "", "25", number = true)
             label("Schedule interval (minutes)", small = true)
@@ -458,6 +459,7 @@ class MainActivity : Activity() {
                     backend = chosen,
                     suPath = suField.text.toString().trim().ifEmpty { null },
                     allowUntestedVersion = untested.isChecked,
+                    syncBeforeRun = syncFirst.isChecked,
                     maxLevels = maxLevels.text.toString().trim().toLongOrNull(),
                     scheduleIntervalMinutes = interval.text.toString().trim().toLongOrNull() ?: cfg.scheduleIntervalMinutes,
                     fixLoop = cfg.fixLoop.copy(enabled = fixLoop.isChecked, diagnosticsRepo = diag.text.toString().trim().ifEmpty { null }),

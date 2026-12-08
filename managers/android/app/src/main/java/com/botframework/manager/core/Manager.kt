@@ -89,6 +89,22 @@ class Manager(
     }
 
     /**
+     * Best-effort sync before a manual run of `only` (or every enabled bot). Never throws: no
+     * network, a GitHub error or a tampered release is logged and the run uses the installed
+     * version. Quarantined versions stay skipped (see [Store.sync]). No-op when `sync_before_run` is off.
+     */
+    fun syncBeforeRun(only: String?) {
+        if (!config.syncBeforeRun) return
+        log("[sync] before run: ${only ?: "all enabled bots"}")
+        try {
+            val failed = sync(only).filter { !it.third }
+            if (failed.isNotEmpty()) log("[sync] before run: continuing with the installed version for ${failed.joinToString { it.first }}")
+        } catch (e: Exception) {
+            log("[sync] before run FAILED: ${e.text}; continuing with the installed version")
+        }
+    }
+
+    /**
      * Finds bots in the repositories the token can read and merges new ones into a copy of the
      * config (existing bots keep all their settings). The caller saves [DiscoveryResult.config].
      */

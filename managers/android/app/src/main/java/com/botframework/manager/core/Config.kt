@@ -99,6 +99,8 @@ data class ManagerConfig(
     /** Scheduler: one pass over all enabled bots at most every this many minutes. */
     val scheduleIntervalMinutes: Long = 180,
     val pollIntervalSecs: Long = 900,
+    /** A manual Run (Dashboard) first syncs the bots it is about to run, best effort. */
+    val syncBeforeRun: Boolean = true,
     val fixLoop: FixLoopConfig = FixLoopConfig(),
     val healthCheck: HealthCheckConfig = HealthCheckConfig(),
 ) : JsonWritable {
@@ -119,6 +121,7 @@ data class ManagerConfig(
         "stall_timeout_secs" to stallTimeoutSecs,
         "schedule_interval_minutes" to scheduleIntervalMinutes,
         "poll_interval_secs" to pollIntervalSecs,
+        "sync_before_run" to syncBeforeRun,
         "fix_loop" to fixLoop,
         "health_check" to healthCheck,
     )
@@ -229,7 +232,8 @@ data class ManagerConfig(
         fun fromJson(m: Map<String, Any?>, errors: MutableList<String>): ManagerConfig {
             unknownKeys("config", m, setOf(
                 "bots", "api_base", "backend", "su_path", "allow_untested_version", "max_levels", "max_run_secs",
-                "stall_timeout_secs", "schedule_interval_minutes", "poll_interval_secs", "fix_loop", "health_check",
+                "stall_timeout_secs", "schedule_interval_minutes", "poll_interval_secs", "sync_before_run", "fix_loop",
+                "health_check",
             ), errors)
             val r = Reader("", m, errors)
             val bots = mutableListOf<BotConfig>()
@@ -297,6 +301,7 @@ data class ManagerConfig(
                 stallTimeoutSecs = r.long("stall_timeout_secs") ?: d.stallTimeoutSecs,
                 scheduleIntervalMinutes = r.long("schedule_interval_minutes") ?: d.scheduleIntervalMinutes,
                 pollIntervalSecs = r.long("poll_interval_secs") ?: d.pollIntervalSecs,
+                syncBeforeRun = r.bool("sync_before_run") ?: d.syncBeforeRun,
                 fixLoop = fl,
                 healthCheck = hc,
             )

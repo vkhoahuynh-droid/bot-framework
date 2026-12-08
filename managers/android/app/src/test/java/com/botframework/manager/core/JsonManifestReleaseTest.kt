@@ -177,6 +177,23 @@ class ConfigTest {
     }
 
     @Test
+    fun syncBeforeRunDefaultsTrueParsesAndRoundTrips() {
+        assertTrue(ManagerConfig().syncBeforeRun)
+        assertTrue(ManagerConfig.parse("{}").syncBeforeRun)
+        assertTrue(ManagerConfig().toJsonText().contains("\"sync_before_run\": true"))
+        val off = ManagerConfig.parse("""{"sync_before_run":false}""")
+        assertFalse(off.syncBeforeRun)
+        assertTrue(off.toJsonText().contains("\"sync_before_run\": false"))
+        assertEquals(off, ManagerConfig.parse(off.toJsonText()))
+        assertEquals(ManagerConfig(), ManagerConfig.parse(ManagerConfig().toJsonText()))
+        try {
+            ManagerConfig.parse("""{"sync_before_run":"yes"}"""); fail("string accepted")
+        } catch (e: ManagerException) {
+            assertTrue(e.text, e.text.contains("sync_before_run must be true or false"))
+        }
+    }
+
+    @Test
     fun targetLevelParsesRoundTripsAndIsValidated() {
         val cfg = ManagerConfig.parse("""{"bots":[{"name":"fillwords","repo":"o/fillwords","target_level":331}]}""")
         assertEquals(331L, cfg.bots[0].targetLevel)

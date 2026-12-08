@@ -67,7 +67,7 @@ The Settings tab holds:
 - the GitHub token (masked; stored encrypted) and **Discover & Sync**;
 - one form per bot: **Enabled**, **Channel** (`stable`/`beta`), **Max levels**, **Target level (stop at)**, **Save** and **Remove**;
 - **Add a bot by repository**, for a repo discovery does not see;
-- the runner: su path, backend, allow-untested-version, default max levels, schedule interval, fix-loop switch and diagnostics repo;
+- the runner: su path, backend, allow-untested-version, sync before a manual run, default max levels, schedule interval, fix-loop switch and diagnostics repo;
 - **Advanced: Raw JSON**, hidden until **Show raw JSON** is tapped, for the whole `config.json`.
 
 Saving validates first. Unknown keys are refused, so typos fail loudly.
@@ -84,6 +84,7 @@ Saving validates first. Unknown keys are refused, so typos fail loudly.
 | `stall_timeout_secs` | `600` | Limit without a progress event (`started`, `level_done`, `ad_closed`, `unknown_recorded`). |
 | `schedule_interval_minutes` | `180` | When the scheduler is on: one pass over all enabled bots at most this often. |
 | `poll_interval_secs` | `900` | How often the scheduler checks for new releases (minimum 60). |
+| `sync_before_run` | `true` | A manual **Run** / **Run all now** first syncs the bots it is about to run, so a published fix reaches the phone without the scheduler. Best effort: no network, a GitHub error or a tampered release logs a `[sync]` line and the run goes ahead on the installed version. Quarantined versions are still skipped. Scheduled passes do not do this (they already sync every `poll_interval_secs`). |
 | `fix_loop` | off | Same keys and defaults as Windows: `enabled`, `diagnostics_repo`, `draft_release_tag`, `issue_labels`, `dedup_window_secs`, `max_bundle_bytes`. |
 | `health_check` | on | Same keys and defaults as Windows: `enabled`, `min_success_runs`, `max_failures_before_rollback`, `rollback_on_outcomes`. |
 
@@ -110,7 +111,7 @@ Example for Fillwords on a rooted MuMu instance:
 
 ## Using the app
 
-- **Dashboard.** Shows the root and Shizuku badges with the **Check root & Shizuku** probe button. When Shizuku is running but not yet allowed, it also shows **Grant Shizuku permission**. Below that is the runner card: status, **Sync all**, **Run all now**, **Stop** and **Scheduler on/off**, plus the pending-triage count with **Report now** (needs the fix loop on) and **Dry run**. With no bots configured, a **Get started** card shows the two steps (token in Settings, then **Discover & Sync**); otherwise the runner card has **Discover bots**. Each bot gets a card with its channel, a `Target: Lv N` pill when a target level is set, the last completed in-game level, current and previous version, health, quarantined versions, and the buttons **Sync**, **Run**, **Stop**, **Rollback** and **Unquarantine**.
+- **Dashboard.** Shows the root and Shizuku badges with the **Check root & Shizuku** probe button. When Shizuku is running but not yet allowed, it also shows **Grant Shizuku permission**. Below that is the runner card: status, **Sync all**, **Run all now**, **Stop** and **Scheduler on/off**, plus the pending-triage count with **Report now** (needs the fix loop on) and **Dry run**. With no bots configured, a **Get started** card shows the two steps (token in Settings, then **Discover & Sync**); otherwise the runner card has **Discover bots**. Each bot gets a card with its channel, a `Target: Lv N` pill when a target level is set, the last completed in-game level, current and previous version, health, quarantined versions, and the buttons **Sync**, **Run**, **Stop**, **Rollback** and **Unquarantine**, plus **Settings**, which opens that bot's form (enabled, channel, levels, limits) in the card. With `sync_before_run` on (the default), **Run** and **Run all now** sync first; the log shows `[sync] before run: ...`.
 - **Logs & Runs.** Recent runs (outcome, version, levels, last completed in-game level from `level_done.label`, triage reason, issue link) and the live log. Log lines are scrubbed of the token before they are kept.
 - **Settings.** See above.
 
