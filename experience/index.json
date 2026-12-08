@@ -1,7 +1,26 @@
 {
   "schema": 1,
-  "next_item_id": 10,
-  "items": [],
+  "next_item_id": 16,
+  "items": [
+    {
+      "id": "EXP-015",
+      "tag": "fix-loop-noise",
+      "count": 1,
+      "summary": "Each manager keeps its own known_unknown_reasons, so the first clean (ok) runs of a no-op beta on two managers opened two different issues (#3, #4) for already-seen unknown reasons with different fingerprints; the hourly agent will spend runs on them",
+      "proposed_target": "docs/fix-loop-spec.md",
+      "status": "open",
+      "first_seen": "2026-12-08",
+      "last_seen": "2026-12-08",
+      "seen_in": [
+        "fix-loop-rollout-live"
+      ],
+      "notes": [
+        "proposal: Decide whether new unknown reasons from an `ok` run should open a bot-failure issue or only be counted/labelled lower priority, or share known reasons across managers"
+      ],
+      "resolution_note": "",
+      "resolved_on": null
+    }
+  ],
   "archived_items": [
     {
       "id": "EXP-001",
@@ -164,6 +183,96 @@
       ],
       "resolution_note": "Documented PowerShell 5.1 git commit -F, `if ($?)` chaining guards, and avoiding Get-Content/Set-Content on UTF-8 source in protocols/windows-host.md",
       "resolved_on": "2026-12-07"
+    },
+    {
+      "id": "EXP-010",
+      "tag": "fix-loop-tokens",
+      "count": 1,
+      "summary": "A fine-grained PAT has one permission set for all selected repos, so one manager token cannot be Contents: read on bot repos and Contents: write on the diagnostics repo",
+      "proposed_target": "docs/fix-loop-spec.md",
+      "status": "applied",
+      "first_seen": "2026-12-08",
+      "last_seen": "2026-12-08",
+      "seen_in": [
+        "fix-loop-rollout-live"
+      ],
+      "notes": [
+        "proposal: Optional separate diagnostics token in both managers"
+      ],
+      "resolution_note": "B1 (4500f62): fix_loop.diagnostics_token_env + Orbit Diagnostics token; documented in docs/fix-loop-spec.md",
+      "resolved_on": "2026-12-08"
+    },
+    {
+      "id": "EXP-011",
+      "tag": "github-plan",
+      "count": 1,
+      "summary": "Branch protection and tag rulesets on a private repo return 403 on GitHub Free; the stable-tag guard could not be enforced",
+      "proposed_target": "docs/fix-loop-spec.md",
+      "status": "applied",
+      "first_seen": "2026-12-08",
+      "last_seen": "2026-12-08",
+      "seen_in": [
+        "fix-loop-rollout-live"
+      ],
+      "notes": [
+        "proposal: Document the Free-plan 403 and the three choices (upgrade, public, accept gap)"
+      ],
+      "resolution_note": "Documented 403 and the upgrade/public/accept choices in docs/fix-loop-spec.md; fillwords decision A(c)",
+      "resolved_on": "2026-12-08"
+    },
+    {
+      "id": "EXP-012",
+      "tag": "fix-loop-prompt",
+      "count": 1,
+      "summary": "The prompt's `gh workflow run release.yml --ref fix/...` omitted the required `version` input, so the agent's first real beta dispatch would fail",
+      "proposed_target": "docs/fix-loop-prompt.txt",
+      "status": "applied",
+      "first_seen": "2026-12-08",
+      "last_seen": "2026-12-08",
+      "seen_in": [
+        "fix-loop-rollout-live"
+      ],
+      "notes": [
+        "proposal: Pass `-f version=X.Y.Z-beta.<N+1>` in the prompt and protocol"
+      ],
+      "resolution_note": "Prompt step 7 and protocols/fix-loop.md now pass -f version=X.Y.Z-beta.<N+1> (7644220)",
+      "resolved_on": "2026-12-08"
+    },
+    {
+      "id": "EXP-013",
+      "tag": "windows-host",
+      "count": 1,
+      "summary": "PowerShell 5.1 corrupted the binary bundle download (`>` redirection) and split curl headers built through Start-Process, producing a false hash mismatch; also dropped `\"` in `--jq` args and emitted JSON arrays as one object",
+      "proposed_target": "protocols/windows-host.md",
+      "status": "applied",
+      "first_seen": "2026-12-08",
+      "last_seen": "2026-12-08",
+      "seen_in": [
+        "fix-loop-rollout-live"
+      ],
+      "notes": [
+        "proposal: Add the binary-download, native-quote, ConvertFrom-Json and Ctrl+C rows"
+      ],
+      "resolution_note": "protocols/windows-host.md rows + binary-safe curl.exe download with one retry in docs/fix-loop-prompt.txt",
+      "resolved_on": "2026-12-08"
+    },
+    {
+      "id": "EXP-014",
+      "tag": "fix-loop-backlog",
+      "count": 1,
+      "summary": "Turning on fix_loop on a phone with old run history would have opened issues for every old needs_triage run",
+      "proposed_target": "docs/fix-loop-spec.md",
+      "status": "applied",
+      "first_seen": "2026-12-08",
+      "last_seen": "2026-12-08",
+      "seen_in": [
+        "fix-loop-rollout-live"
+      ],
+      "notes": [
+        "proposal: Runbook step: check the pending count (Dry run) before enabling fix_loop on a device with history"
+      ],
+      "resolution_note": "Runbook in docs/fix-loop-spec.md: check pending count (Dry run) and clear backlog before enabling fix_loop",
+      "resolved_on": "2026-12-08"
     }
   ],
   "sessions": [
@@ -186,6 +295,24 @@
         "EXP-007",
         "EXP-008",
         "EXP-009"
+      ]
+    },
+    {
+      "date": "2026-12-08",
+      "slug": "fix-loop-rollout-live",
+      "bot": "Fillwords",
+      "stack": "Rust bot; Windows manager (Rust) + Orbit Android manager (Kotlin) on MuMu; GitHub Actions; T3 Code scheduled task",
+      "mode": "Maintenance (fix-loop rollout Phases 1-5)",
+      "status": "imported",
+      "summary": "Fix loop taken live: tokens, labels, diagnostics repo, reporting from both managers, hourly agent task, and no-manual-sync beta delivery with the health gate reaching healthy.",
+      "entry_path": "experience/entries/2026-12-08-fix-loop-rollout-live.md",
+      "item_ids": [
+        "EXP-010",
+        "EXP-011",
+        "EXP-012",
+        "EXP-013",
+        "EXP-014",
+        "EXP-015"
       ]
     }
   ]
