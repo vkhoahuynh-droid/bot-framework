@@ -8,7 +8,7 @@ Observe the native meter or warning for the affected session if exposed (percent
 
 | Context used | Action |
 | --- | --- |
-| Below 30% | Focused work; checkpoint at each task boundary. |
+| Below 30% | Focused work; checkpoint only multi-step work at task boundaries, blockers and handoffs (skip trivial single-step tasks). |
 | 30%–39% | Update the affected role checkpoint at the next safe opportunity. |
 | 40%–49% | Mark compaction pending; checkpoint and use one native compaction at a safe opportunity if useful. If already compacted in this cycle, prepare a fresh session when pressure returns. |
 | 50%–59% | Mark fresh-context rotation pending. Finish current bounded work (or reach a consistent checkpoint), then checkpoint and rotate before starting another substantial task. |
@@ -17,13 +17,13 @@ Observe the native meter or warning for the affected session if exposed (percent
 **Rules:**
 - Allow at most one deliberately requested compaction per cycle before preferring rotation (count observable automatic compactions too). A fresh context starts a new cycle, not a new task or correction budget.
 - Never interrupt active writes, builds, tests, analysis or migrations solely due to a threshold; reach a consistent checkpoint first. Cancel only for user request, actual platform limits, or safety.
-- Without a reliable meter, checkpoint after every completed/blocked task, before large analysis/handoff, and at native warnings. If a required control is unavailable, report the limitation and ask the user to reset at a safe boundary.
+- Without a reliable meter, checkpoint at multi-step task boundaries, on blockers, before large analysis/handoff, and at native warnings. If a required control is unavailable, report the limitation and ask the user to reset at a safe boundary.
 
 ## Ownership and checkpoints
 
 - **Orchestrator** owns `context/orchestrator-checkpoint.md`, `context/orchestration-state.json`, and acceptance decisions. Record pending orders, scope, correction attempts, worker ID/status, observed context/compactions, and next decision.
 - **Executor** owns `context/executor-checkpoint.md`. Record task ID, progress, changed files, root cause, evidence pointers, commands/status, unfinished operations, observed context/compactions, and next step. Notify the orchestrator when rotation is pending and wait for recovery; never spawn a replacement.
-- Checkpoint at every completed or blocked task boundary; replace stale sections rather than appending indefinitely. In read-only audit mode, keep checkpoints in conversation and request permission before writing files.
+- Checkpoint per the `ENGINEERING.md` rule (multi-step work, ≥30% pressure, blockers, handoffs and recovery; not trivial single-step tasks); replace stale sections rather than appending indefinitely. In read-only audit mode, keep checkpoints in conversation and request permission before writing files.
 
 ## Rotate only the affected role
 

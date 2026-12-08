@@ -1,20 +1,15 @@
 # Executor checkpoint
 
-Template; no work or session is implied. Executor-owned; update at every completed or blocked task boundary and before recovery. Keep concise and link evidence instead of copying logs. In audit-only mode do not write.
+Template; no work or session is implied. Executor-owned. Write only per the ENGINEERING.md checkpoint rule (multi-step work, ≥30% context pressure, blocker, handoff or recovery); never in audit-only mode. Keep concise; link evidence, do not copy logs.
 
-- Role instructions loaded (EXECUTOR.md and ENGINEERING.md; note changes or reload needed):
-- Assigned task ID, objective, allowed paths and acceptance criteria:
-- Actual worker ID (if exposed) and last order status:
+- Role files loaded (EXECUTOR.md, ENGINEERING.md; reload needed?):
+- Task ID, objective, allowed paths, acceptance criteria; worker ID and last order status:
 - Source root and revision/diff identity:
-- Confirmed root cause, findings and evidence pointers:
-- Changed paths, completed work and incomplete edits:
-- Running or interrupted operations (command/status/side effects):
-- Actual test/validation commands and results; receipt paths:
-- Remaining checks, blockers and next safe step:
-- Failure signature / recovery attempts:
-- Context observation, if reliable (role, metric, time):
-- Context cycle: observed compactions, rotation reason, recovery attempts since progress:
-- Rotation pending (yes/no), next safe boundary, and reason for any temporary threshold overrun:
-- Reset readiness: pending operations, confirmed inactive worker/commands where required, handoff status:
+- Root cause, findings, evidence pointers:
+- Changed paths, completed work, incomplete edits:
+- Running/interrupted operations (command, status, side effects):
+- Validation commands and results; receipt paths:
+- Remaining checks, blockers, next safe step; failure signature / recovery attempts:
+- Context (if reliable): metric/time, compactions, rotation pending + next safe boundary, reset readiness:
 
-Return a compact receipt to the orchestrator and wait for the next order. Never spawn a replacement. Follow `protocols/context-lifecycle.md` when resuming.
+Return a compact receipt and wait for the next order. Never spawn a replacement. Follow `protocols/context-lifecycle.md` when resuming.

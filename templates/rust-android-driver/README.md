@@ -63,4 +63,4 @@ cargo test --all-targets
 cargo test --doc
 ```
 
-Detector thresholds come from real ad frames. The synthetic tests here only pin down basic behaviour, so add every frame your bot captures (positives and negatives) as fixtures in the bot itself.
+The ad-control detectors and their thresholds live in `bot-ad-closer`, which owns the fixture regression suite (`modules/bot-ad-closer/tests/fixture_suite.rs`: in-memory synthetic cases plus captured PNG frames listed in `fixtures/manifest.tsv`). The synthetic tests in this template only pin down adapter behaviour. Add every ad frame your bot captures (positives, and negatives for any game screen that caused a false tap) as fixtures following `modules/bot-ad-closer/fixtures/README.md` and `protocols/ad-closer.md`.

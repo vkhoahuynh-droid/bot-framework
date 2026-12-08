@@ -162,7 +162,7 @@
       "notes": [
         "proposal: windows-host.md: commit messages via `git commit -F <file>`; guard each chained release step with `if ($?)`; never rewrite source with Get-Content/Set-Content (use the Edit tool or [IO.File] with UTF8Encoding($false))"
       ],
-      "resolution_note": "Documented PowerShell 5.1 git commit -F, if (True) chaining guards, and avoiding Get-Content/Set-Content on UTF-8 source in protocols/windows-host.md",
+      "resolution_note": "Documented PowerShell 5.1 git commit -F, `if ($?)` chaining guards, and avoiding Get-Content/Set-Content on UTF-8 source in protocols/windows-host.md",
       "resolved_on": "2026-12-07"
     }
   ],
