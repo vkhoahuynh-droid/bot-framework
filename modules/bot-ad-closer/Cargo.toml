@@ -2,8 +2,11 @@
 name = "bot-ad-closer"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.82"
 description = "Zero-dependency, platform-neutral ad closer for game bots: pluggable close/skip control detectors, a host-driven ad state machine, structured failure telemetry and a fixture regression harness"
 publish = false
 
 [dependencies]
+
+[dev-dependencies]
+png = "0.17"

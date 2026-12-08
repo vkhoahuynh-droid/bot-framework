@@ -71,9 +71,11 @@ taps, escalation evidence is still recorded once, and timeouts give up without B
 
 ## Regression fixtures
 
-Drop captured frames (PPM `P6`) under `fixtures/` and add a row to
-`fixtures/manifest.tsv`; `tests/fixture_suite.rs` checks positives are tapped within
-tolerance with the expected kind and negatives produce no candidates. See
+Synthetic positive/negative cases are generated in memory in `tests/fixture_suite.rs`.
+Drop real captured frames (PNG at original resolution) under `fixtures/captured/` and add a
+row to `fixtures/manifest.tsv`; `tests/fixture_suite.rs` decodes them with `png` (a
+`[dev-dependencies]`-only crate, keeping the library pure `std`) and checks positives are
+tapped within tolerance with the expected kind and negatives produce no candidates. See
 [`fixtures/README.md`](fixtures/README.md).
 
 ## Validation
