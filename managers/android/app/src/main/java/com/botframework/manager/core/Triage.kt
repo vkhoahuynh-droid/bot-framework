@@ -298,8 +298,28 @@ class Triage(
         return collector.allRecords().count { it.needsTriage && !reported.runs.containsKey(it.runId) }
     }
 
-    /** Reports every unreported `needs_triage` run. With `dryRun`, nothing is sent and nothing is written. */
+    /**
+     * Reports every unreported `needs_triage` run, then prunes old evidence directories
+     * ([Collector.pruneEvidence]; unreported runs are kept). With `dryRun`, nothing is sent and
+     * nothing is written or deleted.
+     */
     fun reportPending(dryRun: Boolean, now: () -> Long = Util::nowMs): List<TriageOutcome> = synchronized(lock) {
+        val out = reportPendingLocked(dryRun, now)
+        if (!dryRun) pruneEvidence()
+        out
+    }
+
+    /** Best-effort [Collector.pruneEvidence]; a failure is logged, never thrown. */
+    fun pruneEvidence() {
+        try {
+            val n = collector.pruneEvidence()
+            if (n > 0) log("pruned $n old evidence dir(s) (keeping ${Collector.KEEP_COLLECTED_EVIDENCE} per bot plus unreported runs)")
+        } catch (e: Exception) {
+            log("evidence pruning failed: ${e.text}")
+        }
+    }
+
+    private fun reportPendingLocked(dryRun: Boolean, now: () -> Long): List<TriageOutcome> {
         val reported = Reported.load(reportedPath)
         val pending = collector.allRecords().filter { it.needsTriage && !reported.runs.containsKey(it.runId) }
         if (pending.isEmpty()) return emptyList()
@@ -332,7 +352,7 @@ class Triage(
             if (!dryRun) save(reported)
             out += TriageOutcome(rec.runId, rec.bot, fp, action)
         }
-        out
+        return out
     }
 
     private fun save(r: Reported) {

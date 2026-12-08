@@ -131,6 +131,18 @@ runs/<bot>/local/<run_id>/{events.jsonl, stderr.log, report.json, unknown/..., l
 collected/history.jsonl, known_unknown_reasons.json, reported.json, unknowns/<bot>/<run_id>/
 ```
 
+Retention (automatic, no user action):
+
+| What | Kept |
+| --- | --- |
+| Live log (Logs & Runs) | last 600 lines, in memory |
+| `runs/<bot>/local/<run_id>/` | last 30 runs per bot, pruned after each run |
+| `collected/unknowns/<bot>/<run_id>/` (evidence) | newest 20 per bot among runs that no longer wait for triage, pruned after each pass and after each non-dry **Report now** |
+| Evidence of a `needs_triage` run not yet in `reported.json` `runs` | always, until it is reported (also while the fix loop is off) |
+| `history.jsonl`, `reported.json`, `known_unknown_reasons.json` | never pruned by evidence retention |
+
+An evidence directory with no history record yet (a run still being collected) is also kept. Run ids sort chronologically, so the oldest directories go first.
+
 On the device, shared with shell: `/data/local/tmp/bot-manager/{<bot>/<version>/, runs/, persistent/<bot>/local/, bin/rish-shim}`.
 
 Issue metadata has the same schema 1 fields as Windows, plus `"manager": "android"`. `device` is the phone's manufacturer and model.

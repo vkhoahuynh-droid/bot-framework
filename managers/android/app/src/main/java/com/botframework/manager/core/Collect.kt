@@ -193,7 +193,7 @@ class Collector(dataDir: File) {
             }
         }
         if (files.isNotEmpty()) {
-            val dest = File(File(File(root, "unknowns"), ctx.bot), ctx.runId)
+            val dest = File(File(File(root, UNKNOWNS_DIR), ctx.bot), ctx.runId)
             val copied = mutableListOf<String>()
             for ((src, rel) in files) {
                 val to = File(dest, rel)
@@ -232,6 +232,37 @@ class Collector(dataDir: File) {
         return new
     }
 
+    /**
+     * Deletes old evidence directories `unknowns/<bot>/<run_id>/`, keeping the newest [keep] per
+     * bot among the prunable ones (run ids sort chronologically). A directory is never deleted
+     * while its run still waits for the fix loop: `needs_triage` in history and not in
+     * `reported.json` `runs`. A directory with no history record yet (evidence copied, record not
+     * appended) is kept too. `history.jsonl`, `reported.json` and other files under `collected/`
+     * are never touched. Returns the number of directories deleted.
+     */
+    fun pruneEvidence(keep: Int = KEEP_COLLECTED_EVIDENCE): Int = synchronized(lock) {
+        val botDirs = File(root, UNKNOWNS_DIR).listFiles()?.filter { it.isDirectory } ?: return 0
+        val records = allRecords()
+        val reported = Reported.load(File(root, Triage.REPORTED_FILE))
+        // run id -> true when any record for it is still waiting for triage.
+        val waiting = HashMap<String, Boolean>()
+        for (r in records) {
+            val w = r.needsTriage && !reported.runs.containsKey(r.runId)
+            waiting[r.runId] = (waiting[r.runId] ?: false) || w
+        }
+        var deleted = 0
+        for (botDir in botDirs) {
+            val prunable = botDir.listFiles()
+                ?.filter { it.isDirectory && waiting[it.name] == false }
+                ?.sortedBy { it.name } ?: continue
+            if (prunable.size <= keep) continue
+            for (d in prunable.take(prunable.size - keep)) {
+                if (d.deleteRecursively()) deleted++
+            }
+        }
+        deleted
+    }
+
     /** Last `limit` records, oldest first. */
     fun history(limit: Int): List<RunRecord> = allRecords().takeLast(limit)
 
@@ -251,6 +282,9 @@ class Collector(dataDir: File) {
         val FAILURE_SCREENS = listOf("last_stuck.png", "last_error.png", "last_unsolvable.png")
         const val HISTORY_FILE = "history.jsonl"
         const val KNOWN_REASONS_FILE = "known_unknown_reasons.json"
+        const val UNKNOWNS_DIR = "unknowns"
+        /** Evidence directories kept per bot for runs that no longer wait for triage. */
+        const val KEEP_COLLECTED_EVIDENCE = 20
 
         /** `1765000090000_unknown_screen.png` -> `unknown_screen`. */
         fun reasonFromFileName(name: String): String? {

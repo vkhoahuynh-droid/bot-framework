@@ -268,6 +268,8 @@ class Manager(
             }
         }
         if (config.fixLoop.enabled) reportTriage(false)
+        // Also when the fix loop is off or reporting failed: only runs that no longer wait for triage go.
+        triage.pruneEvidence()
         return records
     }
 
