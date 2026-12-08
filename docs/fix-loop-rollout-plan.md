@@ -9,7 +9,7 @@ References: `protocols/fix-loop.md` (agent runbook), `docs/fix-loop-spec.md` (fo
 
 - **Orchestrator:** one long-lived session (Antigravity, Gemini 4 Neon, thought level medium). It owns this plan to the end, reviews each phase independently and records the result in the phase's Status line.
 - **Executor:** a **new** Claude Code session per phase (Claude Opus 5.5, effort medium), started by the orchestrator with `delegate_task`. Only one executor is active at a time; a phase's executor ends when the phase is accepted.
-- **User-only steps** (marked **USER**) cannot be done by an agent: creating fine-grained tokens, tapping in Orbit on the phone, approving a GitHub plan change. The executor stops and asks; secrets go through `request_secret`, never chat, files, commits or logs.
+- **User-only steps** (marked **USER**) cannot be done by an agent: creating the two fine-grained tokens, tapping in Orbit on the phone, approving a GitHub plan change. The executor stops and asks; secrets go through `request_secret`, never chat, files, commits or logs.
 
 ## Repositories
 
@@ -40,24 +40,23 @@ Status: not started.
 2. Create labels on `fillwords`: `bot-failure`, `fix-in-progress`, `beta-published`, `needs-human` (colors and descriptions from `docs/fix-loop-spec.md`).
 3. Protect `fillwords`: the default branch needs a PR; a tag ruleset keeps stable `v*` tags (no `-` suffix) for the user only, while `vX.Y.Z-beta.N` stays open to the agent token and CI.
    - Branch protection and rulesets on a **private** repo need a paid GitHub plan. Check first. If unavailable, **USER** decides: upgrade, make the repo public, or accept the gap and rely on the prompt's guardrails (record the decision here).
-4. **USER** creates three fine-grained tokens (the executor gives exact click-by-click settings; expiry 90 days):
+4. **USER** creates two fine-grained tokens (the executor gives exact click-by-click settings; expiry 90 days). Decided 2026-12-08: Orbit and the Windows manager share one manager token (same permissions; revoking it means replacing it in both places). The agent token stays separate so no device holds code-write access, and the user's broad `gh` login is not used by the unattended agent.
 
-   | Token | fillwords | bot-diagnostics |
-   | --- | --- | --- |
-   | Orbit (phone) | Metadata read, Contents read, Issues write | Contents write |
-   | Windows manager | Metadata read, Contents read, Issues write | Contents write |
-   | Fix-loop agent | Contents, Pull requests, Issues, Actions: write | Contents read |
+   | Token | Used by | fillwords | bot-diagnostics |
+   | --- | --- | --- | --- |
+   | Manager | Orbit (phone) and Windows manager | Metadata read, Contents read, Issues write | Contents write |
+   | Fix-loop agent | Scheduled fix-loop task only | Contents, Pull requests, Issues, Actions: write | Contents read |
 
 5. Verify each token's reach with harmless read calls through `request_secret` (no token printed).
 
-Acceptance: repo and labels exist; protection applied or the gap recorded; three tokens created and verified.
+Acceptance: repo and labels exist; protection applied or the gap recorded; both tokens created and verified.
 
 Status: not started.
 
 ## Phase 3 — Turn on reporting in both managers and prove it live
 
-1. Windows manager: create `managers/windows/manager.json` (gitignored) from `manager.example.json` with `fillwords` (`channel: beta`), `fix_loop.enabled: true`, `fix_loop.diagnostics_repo: vkhoahuynh-droid/bot-diagnostics`. **USER** puts the Windows token in the user environment variable `BOT_MANAGER_GITHUB_TOKEN` (the executor gives the command; it never sees the value). Build the manager and run `bot-manager report-triage --dry-run`.
-2. Orbit: **USER** pastes the Orbit token in Settings, turns on **Report failures**, sets the diagnostics repo, sets Fillwords' Channel to `beta`, and keeps **Sync before run** on.
+1. Windows manager: create `managers/windows/manager.json` (gitignored) from `manager.example.json` with `fillwords` (`channel: beta`), `fix_loop.enabled: true`, `fix_loop.diagnostics_repo: vkhoahuynh-droid/bot-diagnostics`. **USER** puts the manager token in the user environment variable `BOT_MANAGER_GITHUB_TOKEN` (the executor gives the command; it never sees the value). Build the manager and run `bot-manager report-triage --dry-run`.
+2. Orbit: **USER** pastes the same manager token in Settings, turns on **Report failures**, sets the diagnostics repo, sets Fillwords' Channel to `beta`, and keeps **Sync before run** on.
 3. Live reporting test on each manager: cause one controlled failure (for example an `extra_args` value the bot rejects, giving `bad_args`), let the manager report it, and check: the bundle is on the `diagnostics` draft release, the issue has the schema-1 Metadata block and `bot-failure`, and no token appears in the issue or bundle. Then restore the config, comment "pipeline test" on each test issue and close it so the fix loop never takes it.
 4. Confirm dedup: a second identical failure within 24 h adds a count, not a new issue.
 
