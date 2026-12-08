@@ -73,7 +73,7 @@ Status: done 2026-12-08. Windows manager (`manager.json` gitignored, `0.2.0-beta
 
 Acceptance: reviewed hand-run; hourly task scheduled and its first tick seen.
 
-Status: not started.
+Status: done 2026-12-08. Registered `Desktop\Fillwords` as T3 Code project (`mcp:91bea193-9c98-454c-86e9-100ea78f126f`). Hand-ran `docs/fix-loop-prompt.txt` with `BOT_FIX_LOOP_GH_TOKEN`: empty queue stopped at "queue empty"; reopened `#1` claimed (`fix-in-progress`), verified bundle SHA-256 (`cf733a42...c916`), diagnosed `bad_args` misconfiguration (`needs-human`), and re-closed `#1`. User approved hand-run; scheduled hourly task (`scheduled-task:eb775cf5-f7c9-4331-85cf-d7f436d1d272`, `freshSession: true`, `everyMs: 3600000`) and verified first tick (`lastRunStatus: succeeded`).
 
 ## Phase 5 — End-to-end beta delivery, then documentation
 
