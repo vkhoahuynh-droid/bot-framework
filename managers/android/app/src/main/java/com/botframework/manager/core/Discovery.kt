@@ -42,8 +42,10 @@ data class DiscoveryResult(
  * every user setting (channel, max_levels, target_level, enabled...).
  */
 object Discovery {
-    /** Defaults for a newly discovered bot: short runs and a quick stall watchdog. */
-    const val DEFAULT_MAX_RUN_SECS = 1_800L
+    /**
+     * Default for a newly discovered bot: a quick stall watchdog. The run-time limit is left unset so
+     * the global `max_run_secs` applies; a short per-bot cap killed healthy multi-hour runs mid-level.
+     */
     const val DEFAULT_STALL_TIMEOUT_SECS = 180L
 
     /**
@@ -93,7 +95,6 @@ object Discovery {
                 channel = found.channel,
                 enabled = true,
                 source = "release",
-                maxRunSecs = DEFAULT_MAX_RUN_SECS,
                 stallTimeoutSecs = DEFAULT_STALL_TIMEOUT_SECS,
                 persistentDataDir = KNOWN_PERSISTENT_DATA_DIR[found.name],
             )

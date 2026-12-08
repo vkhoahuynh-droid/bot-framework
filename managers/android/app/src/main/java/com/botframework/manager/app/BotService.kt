@@ -125,7 +125,9 @@ class BotService : Service() {
     private fun runTask(task: String, bot: String?, channel: String?) {
         val cfg = host.config()
         val mgr = host.manager(cfg)
-        acquireWakeLock(cfg.maxRunSecs * 1000 + 30 * 60_000)
+        // Per-bot limits can exceed the global one, and "run all" runs the enabled bots back to back.
+        val runSecs = cfg.bots.filter { it.enabled }.sumOf { cfg.maxRunSecsFor(it) }.coerceAtLeast(cfg.maxRunSecs)
+        acquireWakeLock(runSecs * 1000 + 30 * 60_000)
         try {
             when (task) {
                 TASK_SYNC -> {

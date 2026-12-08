@@ -41,7 +41,7 @@ class DiscoveryTest {
         val bot = r.config.bots.single()
         assertEquals(BotConfig(
             name = "fillwords", repo = "me/fillwords", channel = Channel.STABLE, enabled = true, source = "release",
-            maxRunSecs = 1_800, stallTimeoutSecs = 180, persistentDataDir = "--level-pack-dir",
+            maxRunSecs = null, stallTimeoutSecs = 180, persistentDataDir = "--level-pack-dir",
         ), bot)
         assertEquals(listOf(DiscoveredBot("fillwords", "me/fillwords", Channel.STABLE, "1.0.0")), r.added)
         assertEquals("Discovered 1 bot: fillwords (stable)", r.summary())

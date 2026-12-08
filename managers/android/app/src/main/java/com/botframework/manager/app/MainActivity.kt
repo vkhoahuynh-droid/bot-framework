@@ -64,6 +64,8 @@ class MainActivity : Activity() {
     private var showRawJson = false
     /** Bot names the Settings forms were built for; Settings re-renders only when they change. */
     private var settingsBots: List<String> = emptyList()
+    /** Bot whose settings form is open on its Dashboard card; live refreshes pause while it holds input. */
+    private var editingBot: String? = null
 
     private val onChange: () -> Unit = {
         if (!refreshQueued) {
@@ -71,7 +73,9 @@ class MainActivity : Activity() {
             ui.postDelayed({
                 refreshQueued = false
                 // Settings holds unsaved form input: rebuild it only when discovery changed the bot list.
-                if (tab != Tab.SETTINGS || host.config().bots.map { it.name } != settingsBots) render()
+                // The Dashboard's open bot form likewise holds input until it is saved or closed.
+                val editing = tab == Tab.DASHBOARD && editingBot != null
+                if (!editing && (tab != Tab.SETTINGS || host.config().bots.map { it.name } != settingsBots)) render()
             }, 500)
         }
     }
@@ -109,7 +113,7 @@ class MainActivity : Activity() {
         for ((i, t) in Tab.entries.withIndex()) {
             val b = Button(this@MainActivity).apply {
                 text = t.title
-                setOnClickListener { tab = t; render() }
+                setOnClickListener { tab = t; editingBot = null; render() }
             }
             tabButtons[t] = b
             bar.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -137,7 +141,7 @@ class MainActivity : Activity() {
         host.addListener(onChange)
         // Back from the overlay permission screen: show the panel for a bot that is already running.
         if (host.activeOverlay != null) syncOverlayIfBusy()
-        if (tab != Tab.SETTINGS) render()
+        if (tab != Tab.SETTINGS && editingBot == null) render()
     }
 
     override fun onPause() {
@@ -241,7 +245,11 @@ class MainActivity : Activity() {
         // Last in-game level each bot reported (level_done.label), newest run first.
         val lastLabels = mutableMapOf<String, String>()
         mgr?.collector?.history(50)?.asReversed()?.forEach { r -> r.lastLevelLabel?.let { lastLabels.putIfAbsent(r.bot, it) } }
-        for (b in cfg.bots) botCard(b, store, lastLabels[b.name])
+        if (editingBot != null && cfg.bot(editingBot!!) == null) editingBot = null
+        for (b in cfg.bots) {
+            botCard(b, store, lastLabels[b.name])
+            if (editingBot == b.name) botEditor(b)
+        }
     }
 
     /** Floating status panel: permission, on/off toggle. A running bot's panel follows the toggle at once. */
@@ -313,6 +321,8 @@ class MainActivity : Activity() {
             button("Unquarantine") { BotService.task(this@MainActivity, BotService.TASK_UNQUARANTINE, b.name, b.channel.id) }
                 .also { it.isEnabled = b.source == "release" },
         )
+        val open = editingBot == b.name
+        row(button(if (open) "Close settings" else "Settings") { editingBot = if (open) null else b.name; render() })
     }
 
     // ---- Logs & runs -----------------------------------------------------------------------
@@ -397,7 +407,9 @@ class MainActivity : Activity() {
             host.lastDiscovery?.let { label(it, small = true) }
             row(button("Discover & Sync", Kind.PRIMARY) { discover() })
         }
-        for (b in cfg.bots) botEditor(b)
+        if (cfg.bots.isNotEmpty()) card {
+            label("Each bot's own settings (channel, levels, run time) are under Settings on its Dashboard card.", small = true)
+        }
         card {
             heading("Add a bot by repository")
             label("Only needed for a repository discovery does not see. The bot name is the repository name.", small = true)
@@ -470,7 +482,7 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Simple per-bot form: enabled, channel, max levels, target level. Other keys are kept as they are. */
+    /** Simple per-bot form: enabled, channel, max levels, target level, run/stall limits. Other keys are kept as they are. */
     private fun botEditor(b: BotConfig) = card {
         heading(b.name)
         label("${b.repo} · ${if (b.source == "bundled") "bundled in the APK" else "GitHub releases"}", small = true)
@@ -485,10 +497,19 @@ class MainActivity : Activity() {
         label("Target level (stop at)", small = true)
         val target = field(b.targetLevel?.takeIf { it > 0 }?.toString() ?: "", "e.g. 331", number = true)
         label("The bot stops once the game shows this level, before playing it. Empty = no target.", small = true)
+        label("Max run time (minutes, empty = global ${host.config().maxRunSecs / 60})", small = true)
+        val maxRun = field(b.maxRunSecs?.let { (it / 60).toString() } ?: "", "180", number = true)
+        label("Stall timeout (seconds without progress, empty = global ${host.config().stallTimeoutSecs})", small = true)
+        val stall = field(b.stallTimeoutSecs?.toString() ?: "", "180", number = true)
         row(
             button("Save", Kind.PRIMARY) {
                 val max = optionalNumber(maxLevels.text.toString(), "Max levels") ?: return@button
                 val tgt = optionalNumber(target.text.toString(), "Target level") ?: return@button
+                val run = optionalNumber(maxRun.text.toString(), "Max run time") ?: return@button
+                val stl = optionalNumber(stall.text.toString(), "Stall timeout") ?: return@button
+                if ((run.value ?: 1) <= 0 || (stl.value ?: 1) <= 0) {
+                    alert("Not saved", "Max run time and stall timeout must be positive (or empty)"); return@button
+                }
                 val now = host.config()
                 if (now.bot(b.name) == null) {
                     alert("Not saved", "${b.name} is no longer configured"); return@button
@@ -499,13 +520,17 @@ class MainActivity : Activity() {
                         channel = Channel.parse(selected(channel) ?: "") ?: it.channel,
                         maxLevels = max.value,
                         targetLevel = tgt.value?.takeIf { v -> v > 0 },
+                        maxRunSecs = run.value?.let { v -> v * 60 },
+                        stallTimeoutSecs = stl.value,
                     )
                 }
+                editingBot = null
                 saveConfig(now.copy(bots = updated), "Saved ${b.name}")
             },
             button("Remove", Kind.DANGER) {
                 confirm("Remove ${b.name} from this manager? Installed versions stay on disk until the next cleanup.") {
                     val now = host.config()
+                    editingBot = null
                     saveConfig(now.copy(bots = now.bots.filter { it.name != b.name }), "Removed ${b.name}")
                 }
             },
