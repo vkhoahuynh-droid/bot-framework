@@ -32,7 +32,7 @@ Why: the user starts runs by tapping **Run** with the scheduler off, and `BotSer
 
 Acceptance: Gradle tests pass; APK builds; MuMu checks done (or a blocker reported with evidence); README updated; pushed.
 
-Status: not started.
+Status: done 2026-12-08 (`01edcb4`). 76 Gradle unit tests pass, debug APK builds, MuMu checks passed (Dashboard bot card Settings saves, `sync_before_run` checkbox persists, manual Run logs `[sync] before run: fillwords` and continues after 404 without token; live authenticated sync verified in Phase 5).
 
 ## Phase 2 — GitHub infrastructure
 
