@@ -219,8 +219,8 @@ pub fn parse_trust(text: &str) -> LockState {
         .find_map(flag)
         .or_else(|| text.lines().find_map(flag));
     match value {
-        Some("true") => LockState::Locked,
-        Some("false") => LockState::Unlocked,
+        Some("true" | "1") => LockState::Locked,
+        Some("false" | "0") => LockState::Unlocked,
         _ => LockState::Unknown,
     }
 }
@@ -816,6 +816,13 @@ mod tests {
         assert_eq!(parse_trust(&open), LockState::Unlocked);
         let no_current = " User \"Owner\" (id=0, flags=0x13): trusted=false, deviceLocked=false\n";
         assert_eq!(parse_trust(no_current), LockState::Unlocked);
+        let a16_moto = " User \"Owner\" (id=0, flags=0x4c13) (current): trustState=UNTRUSTED, \
+            trustManaged=0, deviceLocked=1, isActiveUnlockRunning=0, strongAuthRequired=0x0\n";
+        assert_eq!(parse_trust(a16_moto), LockState::Locked);
+        assert_eq!(
+            parse_trust(&a16_moto.replace("deviceLocked=1", "deviceLocked=0")),
+            LockState::Unlocked
+        );
         assert_eq!(
             parse_trust("Can't find service: trust\n"),
             LockState::Unknown
