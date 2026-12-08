@@ -1,6 +1,6 @@
 # Fix-loop rollout plan (Orbit + Windows manager)
 
-Status: approved 2026-12-08. Not started.
+Status: complete 2026-12-08 (Phases 1–5 done).
 Goal: a bot failure on the phone (Orbit Browser) or on a device driven by the Windows manager (adb or iPhone) becomes a `bot-failure` issue, the scheduled fix-loop agent publishes a beta fix, and the manager installs it without the user having to remember a sync. The health gate rolls back a bad beta. Stable promotion stays with the user.
 
 References: `protocols/fix-loop.md` (agent runbook), `docs/fix-loop-spec.md` (formats, labels, tokens, scheduling), `docs/fix-loop-prompt.txt` (scheduled prompt), `managers/android/README.md`, `managers/windows/README.md`.
@@ -84,7 +84,7 @@ Status: done 2026-12-08. Registered `Desktop\Fillwords` as T3 Code project (`mcp
 
 Acceptance: a beta installed by both managers with no manual sync; health gate observed; docs and experience committed and pushed.
 
-Status: not started.
+Status: done 2026-12-08 (`7644220`, `80df8d3`). Dispatched `v0.2.0-beta.12` via `release.yml` (`prerelease: true`, run 48161831010); both Orbit on MuMu (via `sync_before_run`) and Windows manager daemon (via automatic poll) installed `0.2.0-beta.12` with no manual sync and reached `healthy` after clean 3-level runs. Updated `docs/manager-plan.md`, `docs/fix-loop-spec.md` (weekly + onboarding runbook), `docs/fix-loop-prompt.txt` (added `-f version=` and PS 5.1 binary download guidance; synced to live hourly task), `protocols/fix-loop.md`, `protocols/windows-host.md`, and both manager READMEs. Captured EXP-010..015 in `experience/`. `check_config.py` (`static_pass: true`) and 115 kit tests pass.
 
 ## Out of scope
 
