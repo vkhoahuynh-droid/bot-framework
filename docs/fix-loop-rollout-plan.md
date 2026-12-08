@@ -51,7 +51,7 @@ Status: done 2026-12-08 (`01edcb4`). 76 Gradle unit tests pass, debug APK builds
 
 Acceptance: repo and labels exist; protection applied or the gap recorded; both tokens created and verified.
 
-Status: not started.
+Status: done 2026-12-08 (`4500f62`). `vkhoahuynh-droid/bot-diagnostics` created (private, README, 0 releases); 4 labels created on `fillwords` (`bot-failure`, `fix-in-progress`, `beta-published`, `needs-human`). Decision A(c): `fillwords` stays private on GitHub Free — branch/tag ruleset gap accepted, relying on fresh-session prompt guardrails. Decision B1 (`4500f62`): added optional separate diagnostics token to both managers (`fix_loop.diagnostics_token_env` on Windows, encrypted Diagnostics token in Orbit; 159 Rust tests + Clippy + 80 Gradle tests pass). All 3 fine-grained tokens (`bot-manager-issues`, `bot-manager-diagnostics` scoped to `bot-diagnostics` only [404 on `fillwords`], `fix-loop-agent`) verified via read-only API calls and saved to Windows User env vars (`BOT_MANAGER_GITHUB_TOKEN`, `BOT_MANAGER_DIAGNOSTICS_TOKEN`, `BOT_FIX_LOOP_GH_TOKEN`).
 
 ## Phase 3 — Turn on reporting in both managers and prove it live
 
