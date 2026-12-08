@@ -8,7 +8,12 @@
 - Feeds the fix loop: it uploads diagnostic bundles, opens `bot-failure` issues, and gates new versions with a health check that rolls back automatically.
 - Serves a local web dashboard (`http://127.0.0.1:17823/`) while the daemon runs.
 
-It follows `protocols/bot-contract.md` (manifest schema 1, run protocol 1) and `protocols/fix-loop.md`. Phases 2, 3 and 7 of `docs/manager-plan.md` built it.
+It follows `protocols/bot-contract.md` (manifest schema 1, run protocol 1) and `protocols/fix-loop.md`. Phases 2, 3 and 7 of `docs/manager-plan.md` built it. Fix-loop setup, the weekly review and promote routine, and how to onboard a new bot are in `docs/fix-loop-spec.md` ("User runbook").
+
+Fix-loop delivery verified live on 2026-12-08:
+- With `fix_loop` reporting through a separate `diagnostics_token_env`, the daemon's first release poll installed the new beta with no manual `sync`: `[sync] fillwords beta: installed 0.2.0-beta.12 (verified; previous 0.2.0-beta.11); health check pending`.
+- After one clean run, it logged `[health] fillwords 0.2.0-beta.12 (beta): healthy`.
+- Unlike Orbit's manual **Run**, `run-once` and the dashboard's **Run now** do not sync first. New releases arrive through `sync` or the daemon poll (`poll_interval_secs`, and once at daemon start).
 
 ## Build and test
 

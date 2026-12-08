@@ -6,7 +6,7 @@
 - Collects `report.json`, `unknown/` and `last_*.png` failure screens.
 - Feeds the fix loop: it builds token-scrubbed diagnostic bundles, uploads them to a draft release, opens deduplicated `bot-failure` issues (metadata schema 1), and gates new versions with a health check that rolls back and quarantines automatically.
 
-It follows `protocols/bot-contract.md` (manifest schema 1, run protocol 1, platform `android-local`) and `protocols/fix-loop.md`. Phase 4 of `docs/manager-plan.md` built it.
+It follows `protocols/bot-contract.md` (manifest schema 1, run protocol 1, platform `android-local`) and `protocols/fix-loop.md`. Phase 4 of `docs/manager-plan.md` built it. Fix-loop setup, the weekly review and promote routine, and how to onboard a new bot are in `docs/fix-loop-spec.md` ("User runbook").
 
 ## Build and test
 
@@ -144,12 +144,18 @@ Issue metadata has the same schema 1 fields as Windows, plus `"manager": "androi
 - Everything under `/data/local/tmp/bot-manager/` is readable by shell. That is why the device copy is re-hashed before every run.
 - Token scopes are in `protocols/fix-loop.md`: bot repos need Contents read and Issues write; only the diagnostics repo needs Contents write (held by the diagnostics token when one is saved).
 
+## Verified live
+
+On MuMu (Android 12) with real fine-grained tokens, 2026-12-08 (`docs/fix-loop-rollout-plan.md`):
+- Root runs through `/system/xbin/mu_bak`.
+- The per-bot Settings form and the `sync_before_run` checkbox.
+- Bundle upload with the separate diagnostics token, scrubbed `bot-failure` issues, and dedup.
+- A manual **Run** that synced and installed a new beta (`[sync] before run: fillwords`, then `installed 0.2.0-beta.12 (previous 0.2.0-beta.11), health pending`), followed by `[health] fillwords 0.2.0-beta.12 (beta): healthy` after one clean run.
+
 ## Not verified live yet
 
-- A full bot run through root or Shizuku on a device.
-- The Shizuku `UserService` path.
+- A bot run through Shizuku on a device, and the Shizuku `UserService` path.
 - Exec of a bundled bot from `nativeLibraryDir`.
-- The GitHub write path, which has only been tested against stubs.
-- Bot discovery against the real GitHub API (tested against stubs only), and the new Settings forms on a device.
+- Bot discovery against the real GitHub API (tested against stubs only).
 
 The debug APK has been installed and launched on MuMu (Android 12, API 32) under the old application id `com.botframework.manager`. There, the Dashboard probe, the in-emulator SuperUser prompt and the three tabs worked. The renamed `com.orbit.browser` build installs as a separate app.

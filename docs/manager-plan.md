@@ -1,6 +1,6 @@
 # Bot Manager plan
 
-Status: Phases 0–4 completed 2026-12-06. Phase 5 (iOS support) completed 2026-12-07 (Windows-side ready; live iPhone 16e check pending). Phase 6 (first iOS bot) not started. Phase 7 (daily quota scheduler and web dashboard) completed 2026-12-08 (code, 154 tests, live Android 16 wake/play/sleep & locked checks, and live dashboard verified). Decisions recorded 2026-12-06, and the iOS decision changed 2026-12-07.
+Status: Phases 0–4 completed 2026-12-06. Phase 5 (iOS support) completed 2026-12-07 (Windows-side ready; live iPhone 16e check pending). Phase 6 (first iOS bot) not started. Phase 7 (daily quota scheduler and web dashboard) completed 2026-12-08 (code, 154 tests, live Android 16 wake/play/sleep & locked checks, and live dashboard verified). The fix-loop rollout (`docs/fix-loop-rollout-plan.md`) was live-verified end to end on 2026-12-08 with real tokens, the hourly fix-loop task and no-manual-sync beta delivery to both managers. Decisions recorded 2026-12-06, and the iOS decision changed 2026-12-07.
 
 ## Goal
 Managers run bots built with this framework. A Windows manager drives Android devices, rooted or not, over adb. An Android manager runs on the phone itself, rooted or not. Managers install and update bots from GitHub Releases, report failures to a T3 Code fix loop, and pick up fixed versions after they are promoted.
@@ -52,14 +52,20 @@ Run each phase in its own new session (T3 thread). That session reads this file 
      - Fillwords reports leaving the launcher (`org.fossify.home`) as `ad_closed`.
 3. **Fix loop.** On a failure or a new unknown reason, the manager uploads a bundle (to a draft release or a private diagnostics repo) and opens an issue. The T3 scheduled task diagnoses, fixes, opens a PR and builds a beta. A health check gates the new version, with automatic rollback.
    **Status: completed 2026-12-06.**
-   - Protocol: `protocols/fix-loop.md` (agent runbook) and `docs/fix-loop-spec.md` cover the architecture, token scopes, issue metadata schema 1, dedup, the label lifecycle (`bot-failure`, `fix-in-progress`, `beta-published`, `needs-human`), untrusted-input rules and the beta-only deployment gate. The ready-to-paste scheduled-task prompt is `docs/fix-loop-prompt.txt`. No live task is scheduled yet.
+   - Protocol: `protocols/fix-loop.md` (agent runbook) and `docs/fix-loop-spec.md` cover the architecture, token scopes, issue metadata schema 1, dedup, the label lifecycle (`bot-failure`, `fix-in-progress`, `beta-published`, `needs-human`), untrusted-input rules and the beta-only deployment gate. The ready-to-paste scheduled-task prompt is `docs/fix-loop-prompt.txt`. It is scheduled hourly for `fillwords` (2026-12-08), and the weekly user routine is in `docs/fix-loop-spec.md` ("User runbook").
    - Manager (`managers/windows`, 68 tests):
      - New `bundle` module: a deterministic stored zip, size-capped and token-scrubbed, with no new dependency.
      - New `triage` module: fingerprint dedup through `collected/reported.json` and open-issue markers, a draft-release upload, labels, and a `bot-failure` issue with a metadata JSON block.
      - GitHub write calls in `release`. The token goes only to the API host and the upload host.
      - Health gate in `store`: `pending` or `healthy` per channel, auto-rollback and quarantine. `device` and `cancelled` outcomes are neutral.
      - New commands `report-triage [--dry-run]` and `unquarantine`. `status` shows health and quarantine. Reporting is wired into `run-once` and `daemon`. Config gets `fix_loop` (off by default) and `health_check` (on).
-   - Not yet verified live: the GitHub write path has been tested only against a local HTTP stub and an in-memory fake. The first live use needs a private diagnostics repo, a fine-grained token with the documented scopes, and one `report-triage` run. A hand-run of the fix-loop prompt must be reviewed before it is scheduled.
+   - **Live-verified 2026-12-08** (`docs/fix-loop-rollout-plan.md`, Phases 1–5):
+     - Infrastructure: the private `bot-diagnostics` repo, the four labels on `fillwords`, and three fine-grained tokens (manager, diagnostics and agent).
+     - Decision B1 (`4500f62`): an optional separate diagnostics token, `fix_loop.diagnostics_token_env` on Windows and the Orbit **Diagnostics GitHub token**. It exists because a fine-grained PAT has one permission set for all its repos.
+     - Reporting, scrubbing and dedup: issue `#1` from Windows and `#2` from Orbit.
+     - The hourly scheduled fix-loop task in T3 Code: a hand-run was reviewed first.
+     - No-manual-sync delivery of `v0.2.0-beta.12`: Orbit's `sync_before_run` on a manual **Run**, and the Windows daemon's first poll. Then the health gate reached `healthy` on both.
+     - Still open: the stable-tag and branch rulesets, because a private repo on GitHub Free returns 403 for them (decision A(c), gap accepted).
    - Carried into Phase 4: the Android manager reuses the bundle format, the issue schema, `reported.json` dedup and the health-gate rules. Fillwords still reports leaving the launcher as `ad_closed`, and the `unknown_screen` reason from the Phase 2 live run is now a fix-loop candidate.
 4. **Android manager (Kotlin plus bundled Rust binaries).** Rooted devices first: run the bot through `su`, which enables the injector, memory oracle and config watch. Then non-root through Shizuku.
    **Status: completed 2026-12-06.**
@@ -80,11 +86,13 @@ Run each phase in its own new session (T3 thread). That session reads this file 
      - The UI has three tabs: Dashboard, Logs & Runs, and Settings.
      - The token is kept with Keystore AES-GCM.
    - Live check: the debug APK installed and launched on MuMu `127.0.0.1:16480` (API 32). The Dashboard probe reached the in-emulator SuperUser prompt, which was denied, and the badge showed "not available". All three tabs rendered with no crash.
+   - Verified live later (2026-12-08, fix-loop rollout):
+     - Root runs on MuMu through `/system/xbin/mu_bak`.
+     - The GitHub write path: bundle upload with the separate diagnostics token, and issues `#2` and `#3`.
+     - `sync_before_run` (`01edcb4`, default `true`): a manual **Run** synced and installed `v0.2.0-beta.12` (`[sync] before run: fillwords`), then the health gate reached `healthy`.
    - Not yet verified live:
-     - A bot run through root or Shizuku on a device.
      - The Shizuku `UserService`.
      - Exec of a bundled bot from `nativeLibraryDir`.
-     - The GitHub write path.
    - Follow-up: Fillwords' `shells` should add `"direct"`, so root runs avoid `--shell su`.
 5. **iOS support: contract, WDA transport and Windows manager.** Goal: a Windows PC runs vision-only bots on stock iPhones over USB, through a preinstalled WebDriverAgent signed with a free Apple ID. The user's reference was a third-party guide whose Windows route (Appium with a preinstalled WDA and a RemoteXPC tunnel) shows that the path is viable. Copy no code or links from it, and don't require Appium.
    **Status: completed 2026-12-07 (Windows-side ready; live iPhone 16e verification pending).**
