@@ -59,6 +59,8 @@ pub enum TransportError {
     /// The operation does not exist on this platform (e.g. a shell command on
     /// `windows-ios`, or input mode `wda` on Android).
     Unsupported(String),
+    /// A caller-supplied value (e.g. a package name) is malformed; nothing was sent.
+    InvalidArgument(String),
 }
 
 impl fmt::Display for TransportError {
@@ -81,6 +83,7 @@ impl fmt::Display for TransportError {
                 message,
             } => write!(f, "WDA request failed: {message}"),
             Self::Unsupported(what) => write!(f, "unsupported on this platform: {what}"),
+            Self::InvalidArgument(what) => write!(f, "invalid argument: {what}"),
         }
     }
 }
@@ -122,6 +125,54 @@ pub fn shell_quote(s: &str) -> String {
     }
     let escaped = s.replace('\'', "'\"'\"'");
     format!("'{escaped}'")
+}
+
+/// True for a Java identifier made of ASCII letters, digits, `_` (and `$` when allowed),
+/// not starting with a digit.
+fn is_identifier(seg: &str, allow_dollar: bool) -> bool {
+    let mut bytes = seg.bytes();
+    matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_' || (allow_dollar && b == b'$'))
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || (allow_dollar && b == b'$'))
+}
+
+/// Rejects anything that is not a plain Android package name (`com.example.game`), so a
+/// bad manifest value can never reach a device shell command.
+pub fn validate_package_name(package: &str) -> Result<(), TransportError> {
+    if !package.is_empty() && package.split('.').all(|seg| is_identifier(seg, false)) {
+        Ok(())
+    } else {
+        Err(TransportError::InvalidArgument(format!(
+            "invalid Android package name {package:?}"
+        )))
+    }
+}
+
+/// Picks the `<package>/<activity>` component from `cmd package resolve-activity --brief`
+/// output (`priority=0 preferredOrder=0 ...` then the component on the last line). Returns
+/// `None` for "No activity found", a component of another package (e.g. the system
+/// chooser) or anything that is not a well-formed class name.
+pub fn parse_resolved_component(out: &str, package: &str) -> Option<String> {
+    let line = out
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty() && l.contains('/'))?;
+    let (pkg, activity) = line.split_once('/')?;
+    let class = activity.strip_prefix('.').unwrap_or(activity);
+    let valid_class = !class.is_empty() && class.split('.').all(|seg| is_identifier(seg, true));
+    (pkg == package && valid_class).then(|| line.to_string())
+}
+
+/// `am start` can exit 0 while printing `Error: ...` (unknown component, no activity);
+/// treat that as a failure. `Warning: Activity not started, its current task has been
+/// brought to the front` is success.
+fn check_am_start(out: &str) -> Result<(), TransportError> {
+    match out.lines().map(str::trim).find(|l| l.starts_with("Error")) {
+        Some(err) => Err(TransportError::CommandFailed {
+            status: None,
+            stderr: err.to_string(),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Runs a prepared process and returns its output, failing on a non-zero exit status.
@@ -265,12 +316,31 @@ pub trait DeviceTransport {
     }
 
     /// Brings the game's task to the front (also how to leave a store redirect).
+    ///
+    /// Never uses `monkey -p <pkg> ... 1`: the monkey tool calls
+    /// `IWindowManager.thawRotation()` on startup, which writes
+    /// `accelerometer_rotation=1` and turns the user's Auto-rotate ON every time a bot
+    /// starts. Instead this resolves the launcher activity
+    /// (`cmd package resolve-activity --brief`) and starts it with `am start -n`; if that
+    /// cannot resolve a component of `package`, it falls back to an implicit
+    /// `am start -a MAIN -c LAUNCHER -p <pkg>`. `am start` without `-W` returns as soon as
+    /// the intent is delivered (an already running task is just brought to the front).
     fn launch(&self, package: &str) -> Result<(), TransportError> {
-        self.shell(&format!(
-            "monkey -p {} -c android.intent.category.LAUNCHER 1",
-            shell_quote(package)
-        ))?;
-        Ok(())
+        validate_package_name(package)?;
+        let pkg = shell_quote(package);
+        let resolved = self
+            .shell(&format!(
+                "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {pkg}"
+            ))
+            .ok()
+            .and_then(|out| parse_resolved_component(&out, package));
+        let cmd = match resolved {
+            Some(component) => format!("am start -n {}", shell_quote(&component)),
+            None => format!(
+                "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {pkg}"
+            ),
+        };
+        check_am_start(&self.shell(&cmd)?)
     }
 
     fn pidof(&self, package: &str) -> Option<u32> {
@@ -762,7 +832,11 @@ mod tests {
             .text("pidof", "4321\n")
             .text("dumpsys package", "    versionCode=300871 minSdk=23")
             .text("dumpsys window", "  mCurrentFocus=Window{1 u0 com.example.game/com.unity3d.player.UnityPlayerActivity}")
-            .text("monkey", "Events injected: 1")
+            .text(
+                "resolve-activity",
+                "priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false\ncom.example.game/.MainActivity\n",
+            )
+            .text("am start", "Starting: Intent { cmp=com.example.game/.MainActivity }")
             .text("input keyevent", "")
             .text("cat", "{\"a\":1}");
         assert_eq!(t.pidof("com.example.game"), Some(4321));
@@ -790,11 +864,122 @@ mod tests {
                 "shell:pidof com.example.game",
                 "shell:dumpsys package com.example.game",
                 "shell:dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
-                "shell:monkey -p com.example.game -c android.intent.category.LAUNCHER 1",
+                "shell:cmd package resolve-activity --brief -c android.intent.category.LAUNCHER com.example.game",
+                "shell:am start -n com.example.game/.MainActivity",
                 "shell:input keyevent 4",
                 "exec_out:su -c 'cat '\"'\"'/data/data/x/files/frc a.json'\"'\"' 2>/dev/null'",
             ]
         );
+    }
+
+    const LAUNCH_FALLBACK: &str = "shell:am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.example.game";
+    const RESOLVE: &str = "shell:cmd package resolve-activity --brief -c android.intent.category.LAUNCHER com.example.game";
+
+    #[test]
+    fn parses_resolve_activity_output() {
+        let pkg = "com.example.game";
+        assert_eq!(
+            parse_resolved_component(
+                "priority=0 preferredOrder=0 match=0x108000\r\ncom.example.game/.MainActivity\r\n",
+                pkg
+            )
+            .as_deref(),
+            Some("com.example.game/.MainActivity")
+        );
+        assert_eq!(
+            parse_resolved_component(
+                "com.example.game/com.unity3d.player.UnityPlayerActivity",
+                pkg
+            )
+            .as_deref(),
+            Some("com.example.game/com.unity3d.player.UnityPlayerActivity")
+        );
+        assert_eq!(parse_resolved_component("No activity found", pkg), None);
+        assert_eq!(parse_resolved_component("", pkg), None);
+        // The system chooser or another package is never launched.
+        assert_eq!(
+            parse_resolved_component("android/com.android.internal.app.ResolverActivity", pkg),
+            None
+        );
+        // Shell metacharacters in the activity are rejected.
+        assert_eq!(
+            parse_resolved_component("com.example.game/.Main;reboot", pkg),
+            None
+        );
+    }
+
+    #[test]
+    fn validates_package_names() {
+        assert!(validate_package_name("com.example.game").is_ok());
+        assert!(validate_package_name("com.Example_2.game").is_ok());
+        for bad in [
+            "",
+            "com..game",
+            "com.1game",
+            "com.game;reboot",
+            "com game",
+            ".com",
+        ] {
+            assert!(
+                matches!(
+                    validate_package_name(bad),
+                    Err(TransportError::InvalidArgument(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        let t = MockTransport::new().text("", "");
+        assert!(matches!(
+            t.launch("com.game; reboot"),
+            Err(TransportError::InvalidArgument(_))
+        ));
+        assert!(t.calls().is_empty());
+    }
+
+    #[test]
+    fn launch_falls_back_to_implicit_am_start_and_never_uses_monkey() {
+        // resolve-activity fails (old Android without `cmd package`).
+        let err = MockTransport::new()
+            .on("resolve-activity", vec![Err(255)])
+            .text(
+                "am start",
+                "Starting: Intent { act=android.intent.action.MAIN }",
+            );
+        assert!(err.launch("com.example.game").is_ok());
+        assert_eq!(err.calls(), [RESOLVE, LAUNCH_FALLBACK]);
+
+        // resolve-activity finds nothing.
+        let empty = MockTransport::new()
+            .text("resolve-activity", "No activity found\n")
+            .text(
+                "am start",
+                "Starting: Intent { act=android.intent.action.MAIN }",
+            );
+        assert!(empty.launch("com.example.game").is_ok());
+        assert_eq!(empty.calls(), [RESOLVE, LAUNCH_FALLBACK]);
+
+        // Already running: am start only warns, which is success.
+        let running = MockTransport::new()
+            .text("resolve-activity", "com.example.game/.MainActivity")
+            .text(
+                "am start",
+                "Starting: Intent { cmp=com.example.game/.MainActivity }\nWarning: Activity not started, its current task has been brought to the front",
+            );
+        assert!(running.launch("com.example.game").is_ok());
+
+        // `am start` reporting an error is a failure even with exit status 0.
+        let broken = MockTransport::new().text("resolve-activity", "").text(
+            "am start",
+            "Error: Activity not started, unable to resolve Intent",
+        );
+        assert!(matches!(
+            broken.launch("com.example.game"),
+            Err(TransportError::CommandFailed { status: None, .. })
+        ));
+
+        for t in [&err, &empty, &running, &broken] {
+            assert!(t.calls().iter().all(|c| !c.contains("monkey")));
+        }
     }
 
     #[test]

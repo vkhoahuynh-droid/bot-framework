@@ -90,7 +90,11 @@ mod tests {
         let mock = MockTransport::new()
             .on("screencap -p", vec![Ok(PNG.to_vec())])
             .text("input", "")
-            .text("monkey -p", "Events injected: 1")
+            .text(
+                "resolve-activity",
+                "priority=0 preferredOrder=0 match=0x108000\ncom.example.game/.MainActivity",
+            )
+            .text("am start", "Starting: Intent { cmp=com.example.game/.MainActivity }")
             .text("dumpsys package", "    versionCode=300871 minSdk=23")
             .text(
                 "dumpsys window",
@@ -131,8 +135,10 @@ mod tests {
         assert_eq!(calls[1], "shell:input tap 5 6");
         assert!(calls[2].starts_with("shell:input motionevent DOWN 1 2"));
         assert!(calls[3].starts_with("shell:dumpsys window"));
-        assert!(calls[4].starts_with("shell:monkey -p com.example.game"));
-        assert!(calls[5].starts_with("shell:dumpsys package com.example.game"));
-        assert_eq!(calls.len(), 6);
+        assert!(calls[4].starts_with("shell:cmd package resolve-activity --brief"));
+        assert_eq!(calls[5], "shell:am start -n com.example.game/.MainActivity");
+        assert!(calls[6].starts_with("shell:dumpsys package com.example.game"));
+        assert_eq!(calls.len(), 7);
+        assert!(calls.iter().all(|c| !c.contains("monkey")));
     }
 }
