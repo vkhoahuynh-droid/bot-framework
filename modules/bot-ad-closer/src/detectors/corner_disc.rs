@@ -1,6 +1,6 @@
 //! Small round corner control detector (faded skip/close discs on end cards).
 
-use super::{Candidate, Detector, DetectorKind};
+use super::{AdFrame, Candidate, Detector, DetectorKind};
 use crate::image::RgbImage;
 
 /// Real skip discs score 27 (dark) to 60 (light); game screens stay at or below ~16.
@@ -12,6 +12,10 @@ pub const CORNER_DISC_MIN_SCORE: f32 = 22.0;
 /// "Open Website ⌄") fail the uniform-surround test and are handled at lower priority by
 /// [`super::CornerChevronDetector`].
 pub fn find_corner_disc_button(img: &RgbImage) -> Option<(i32, i32, f32)> {
+    AdFrame::new(img).run_normalized(find_corner_disc_button_raw)
+}
+
+pub(super) fn find_corner_disc_button_raw(img: &RgbImage) -> Option<(i32, i32, f32)> {
     let w = img.width as i32;
     let h = img.height as i32;
     if w < 60 || h < 60 {
@@ -20,18 +24,24 @@ pub fn find_corner_disc_button(img: &RgbImage) -> Option<(i32, i32, f32)> {
     let scale = (w as f32 / 540.0).max(0.5);
     let ymax = (h as f32 * 0.14) as i32;
     let lum = |x: i32, y: i32| img.lum(x.clamp(0, w - 1) as u32, y.clamp(0, h - 1) as u32);
+    let mut unit = [(0.0f32, 0.0f32); 32];
+    for (i, u) in unit.iter_mut().enumerate() {
+        let a = std::f32::consts::TAU * i as f32 / 32.0;
+        *u = (a.cos(), a.sin());
+    }
     let ring = |cx: i32, cy: i32, r0: f32, r1: f32| -> (f32, f32) {
-        let mut vals = [0.0f32; 96];
-        for (k, r) in [r0, (r0 + r1) / 2.0, r1].into_iter().enumerate() {
-            for i in 0..32 {
-                let a = std::f32::consts::TAU * i as f32 / 32.0;
-                let x = (cx as f32 + r * a.cos()).round() as i32;
-                let y = (cy as f32 + r * a.sin()).round() as i32;
-                vals[k * 32 + i] = lum(x, y);
+        let (mut sum, mut sum2) = (0.0f32, 0.0f32);
+        for r in [r0, (r0 + r1) * 0.5, r1] {
+            for &(ca, sa) in &unit {
+                let x = (cx as f32 + r * ca).round() as i32;
+                let y = (cy as f32 + r * sa).round() as i32;
+                let v = lum(x, y);
+                sum += v;
+                sum2 += v * v;
             }
         }
-        let m = vals.iter().sum::<f32>() / vals.len() as f32;
-        let sd = (vals.iter().map(|v| (v - m).powi(2)).sum::<f32>() / vals.len() as f32).sqrt();
+        let m = sum / 96.0;
+        let sd = (sum2 / 96.0 - m * m).max(0.0).sqrt();
         (m, sd)
     };
     let mut best: Option<(i32, i32, f32)> = None;
@@ -86,13 +96,19 @@ impl Detector for CornerDiscDetector {
     }
 
     fn detect(&self, img: &RgbImage) -> Option<Candidate> {
-        find_corner_disc_button(img).map(|(x, y, score)| Candidate {
-            x,
-            y,
-            score,
-            kind: DetectorKind::CornerDisc,
-            detector_id: self.id(),
-        })
+        self.detect_in_frame(&AdFrame::new(img))
+    }
+
+    fn detect_in_frame(&self, frame: &AdFrame<'_>) -> Option<Candidate> {
+        frame
+            .run_normalized(find_corner_disc_button_raw)
+            .map(|(x, y, score)| Candidate {
+                x,
+                y,
+                score,
+                kind: DetectorKind::CornerDisc,
+                detector_id: self.id(),
+            })
     }
 }
 

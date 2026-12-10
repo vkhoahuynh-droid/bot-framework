@@ -1,6 +1,9 @@
 //! Plain row-major RGB frame shared by every detector. Decode PNGs (or any capture format)
 //! in the bot and hand the pixels over as an [`RgbImage`].
 
+/// Canonical frame width (in pixels) at which built-in detector kernels and thresholds are tuned.
+pub const CANONICAL_WIDTH: u32 = 540;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbImage {
     pub width: u32,
@@ -40,6 +43,53 @@ impl RgbImage {
     pub fn lum(&self, x: u32, y: u32) -> f32 {
         let (r, g, b) = self.pixel(x, y);
         0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32
+    }
+
+    /// Resize image to `target_w` preserving aspect ratio (bilinear sampling).
+    pub fn resize_to_width(&self, target_w: u32) -> RgbImage {
+        if self.width == 0 || self.height == 0 || target_w == 0 || self.width == target_w {
+            return self.clone();
+        }
+        let target_h = ((self.height as f64 * target_w as f64) / self.width as f64)
+            .round()
+            .max(1.0) as u32;
+        let mut out = Vec::with_capacity((target_w * target_h * 3) as usize);
+        let sx = self.width as f32 / target_w as f32;
+        let sy = self.height as f32 / target_h as f32;
+
+        for y in 0..target_h {
+            let src_y = ((y as f32 + 0.5) * sy - 0.5).clamp(0.0, (self.height - 1) as f32);
+            let y0 = src_y.floor() as u32;
+            let y1 = (y0 + 1).min(self.height - 1);
+            let wy = src_y - y0 as f32;
+
+            for x in 0..target_w {
+                let src_x = ((x as f32 + 0.5) * sx - 0.5).clamp(0.0, (self.width - 1) as f32);
+                let x0 = src_x.floor() as u32;
+                let x1 = (x0 + 1).min(self.width - 1);
+                let wx = src_x - x0 as f32;
+
+                let p00 = self.pixel(x0, y0);
+                let p10 = self.pixel(x1, y0);
+                let p01 = self.pixel(x0, y1);
+                let p11 = self.pixel(x1, y1);
+
+                let interp = |c00: u8, c10: u8, c01: u8, c11: u8| -> u8 {
+                    let top = c00 as f32 * (1.0 - wx) + c10 as f32 * wx;
+                    let bot = c01 as f32 * (1.0 - wx) + c11 as f32 * wx;
+                    (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8
+                };
+                out.push(interp(p00.0, p10.0, p01.0, p11.0));
+                out.push(interp(p00.1, p10.1, p01.1, p11.1));
+                out.push(interp(p00.2, p10.2, p01.2, p11.2));
+            }
+        }
+
+        RgbImage {
+            width: target_w,
+            height: target_h,
+            data: out,
+        }
     }
 }
 
@@ -99,6 +149,48 @@ pub mod fixtures {
                     if (fy - expected_y).abs() <= 0.11 {
                         img.set_pixel((cx - s / 2 + x) as u32, (cy - s / 2 + y) as u32, ink);
                     }
+                }
+            }
+        }
+    }
+
+    fn point_seg_dist(px: f32, py: f32, (ax, ay): (f32, f32), (bx, by): (f32, f32)) -> f32 {
+        let (dx, dy) = (bx - ax, by - ay);
+        let k = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+        ((px - ax - k * dx).powi(2) + (py - ay - k * dy).powi(2)).sqrt()
+    }
+
+    /// Double chevron ("»") of size `s` with its box centred at (cx, cy).
+    pub fn draw_fast_forward(img: &mut RgbImage, cx: i32, cy: i32, s: i32, ink: (u8, u8, u8)) {
+        for y in 0..s {
+            for x in 0..s {
+                let fx = (x as f32 + 0.5) / s as f32;
+                let fy = (y as f32 + 0.5) / s as f32;
+                let on = [0.0f32, 0.47].iter().any(|&ox| {
+                    let tip = (ox + 0.46, 0.5);
+                    point_seg_dist(fx, fy, (ox + 0.08, 0.14), tip) <= 0.08
+                        || point_seg_dist(fx, fy, (ox + 0.08, 0.86), tip) <= 0.08
+                });
+                if on {
+                    img.set_pixel((cx - s / 2 + x) as u32, (cy - s / 2 + y) as u32, ink);
+                }
+            }
+        }
+    }
+
+    /// Outlined/hollow skip glyph ("▷|") of size `s` with its box centred at (cx, cy).
+    pub fn draw_hollow_skip(img: &mut RgbImage, cx: i32, cy: i32, s: i32, ink: (u8, u8, u8)) {
+        let half_th = 0.09f32;
+        for y in 0..s {
+            for x in 0..s {
+                let fx = (x as f32 + 0.5) / s as f32;
+                let fy = (y as f32 + 0.5) / s as f32;
+                let tri_edge = point_seg_dist(fx, fy, (0.08, 0.08), (0.08, 0.92)) <= half_th
+                    || point_seg_dist(fx, fy, (0.08, 0.08), (0.58, 0.50)) <= half_th
+                    || point_seg_dist(fx, fy, (0.08, 0.92), (0.58, 0.50)) <= half_th;
+                let bar = point_seg_dist(fx, fy, (0.90, 0.08), (0.90, 0.92)) <= half_th;
+                if tri_edge || bar {
+                    img.set_pixel((cx - s / 2 + x) as u32, (cy - s / 2 + y) as u32, ink);
                 }
             }
         }

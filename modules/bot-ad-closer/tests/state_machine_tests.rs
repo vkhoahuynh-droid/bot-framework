@@ -1,13 +1,16 @@
 //! State-machine tests ported from `rust-android-driver/src/ad.rs`, plus iOS (no Back),
 //! exclusion-zone, custom-detector and telemetry coverage.
 
-use bot_ad_closer::image::fixtures::{draw_chevron, draw_disc, draw_x, WHITE};
+use bot_ad_closer::image::fixtures::{draw_chevron, draw_disc, draw_fast_forward, draw_x, WHITE};
 use bot_ad_closer::{
-    handle_ad_focus, handle_ad_focus_with_pipeline, is_billing_component, AdConfig, AdEvidence,
-    AdFocus, AdHost, AdOutcome, Candidate, Detector, DetectorKind, DetectorPipeline, ExclusionZone,
-    PopupAction, PurchaseGuard, RgbImage, SplitMixRng,
+    handle_ad_focus, handle_ad_focus_with_pipeline, is_ad_browser, is_billing_component,
+    spot_tolerance, AdConfig, AdEvidence, AdFocus, AdHost, AdOutcome, Candidate, CloseXDetector,
+    Detector, DetectorKind, DetectorPipeline, ExclusionZone, PopupAction, PurchaseGuard, RgbImage,
+    SplitMixRng,
 };
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 /// Scripted host: focus and frames are consumed per call (the last one repeats).
 struct Mock {
@@ -462,8 +465,10 @@ fn custom_detector_is_registered_and_tapped_in_priority_order() {
     assert_eq!(
         pipeline.detector_ids(),
         vec![
+            "fast_forward",
             "close_x",
             "skip_glyph",
+            "hollow_skip_glyph",
             "corner_disc",
             "corner_chevron",
             "magenta_square"
@@ -514,6 +519,197 @@ fn corner_chevron_redirect_allows_revealed_close_x_in_same_corner() {
     assert_eq!(dev.taps.len(), 2, "{:?}", dev.taps);
     assert!(near(dev.taps[0], 495, 52), "{:?}", dev.taps);
     assert!(near(dev.taps[1], 500, 50), "{:?}", dev.taps);
+}
+
+// ---- Hardening: Fyber pill wait, ad browser, Unknown debounce, cap, lazy scan ----
+
+#[test]
+fn fyber_skip_pill_waits_while_grey_then_taps_when_white_without_falling_through_to_close_x() {
+    // Frame 1: grey (counting) "»" pill in top-right AND a decoy "X" in top-left.
+    // The state machine must wait on the pill rather than tapping the X or reveal-tapping.
+    let mut counting = RgbImage::new(540, 960, (25, 25, 25));
+    draw_fast_forward(&mut counting, 483, 60, 16, (180, 180, 180));
+    draw_x(&mut counting, 50, 50, 10);
+
+    // Frame 2: white (ready) "»" pill in top-right.
+    let mut ready = RgbImage::new(540, 960, (25, 25, 25));
+    draw_fast_forward(&mut ready, 483, 60, 16, (250, 250, 250));
+
+    let mut dev = Mock::new(vec![ad(), ad(), AdFocus::Game], vec![counting, ready]);
+    let out = handle_ad_focus(&mut dev, &AdConfig::default(), &mut SplitMixRng::new(20));
+    assert!(matches!(out, Ok(AdOutcome::Closed { .. })), "{out:?}");
+    assert_eq!(dev.taps.len(), 1, "{:?}", dev.taps);
+    assert!(near(dev.taps[0], 483, 60), "{:?}", dev.taps);
+    assert_eq!(dev.backs, 0);
+}
+
+#[test]
+fn fyber_skip_pill_stops_waiting_after_pill_wait_max_ms() {
+    let mut counting = RgbImage::new(540, 960, (25, 25, 25));
+    draw_fast_forward(&mut counting, 483, 60, 16, (180, 180, 180));
+
+    let cfg = AdConfig {
+        pill_wait_max_ms: 3_000,
+        back_after_ms: 3_000,
+        timeout_ms: 8_000,
+        reveal_after_ms: 60_000,
+        ..AdConfig::default()
+    };
+    let mut dev = Mock::new(vec![ad()], vec![counting]);
+    let out = handle_ad_focus(&mut dev, &cfg, &mut SplitMixRng::new(21));
+    assert!(
+        matches!(out, Ok(AdOutcome::GaveUp { elapsed_ms }) if elapsed_ms > cfg.timeout_ms),
+        "{out:?}"
+    );
+    assert!(dev.taps.is_empty(), "{:?}", dev.taps);
+    assert!(dev.backs >= 1, "expected Back escalation after wait cap");
+}
+
+#[test]
+fn in_package_ad_browser_blames_last_tap_presses_back_and_enforces_timeout() {
+    assert!(is_ad_browser(
+        "com.fyber.inneractive.sdk.activities.InneractiveInternalBrowserActivity"
+    ));
+    assert!(is_ad_browser("com.example.ad.InAppBrowserActivity"));
+    assert!(!is_ad_browser(
+        "com.unity3d.ads.adplayer.FullScreenWebViewDisplay"
+    ));
+    assert!(!is_ad_browser("com.unity3d.player.UnityPlayerActivity"));
+
+    // Tapping X opens an in-package ad browser -> blame X, press Back, return to ad, tap disc.
+    let browser = AdFocus::GameAd(
+        "com.fyber.inneractive.sdk.activities.InneractiveInternalBrowserActivity".into(),
+    );
+    let mut frame = x_frame();
+    draw_disc(&mut frame, 60, 60, 15);
+    let mut dev = Mock::new(
+        vec![ad(), browser.clone(), ad(), AdFocus::Game],
+        vec![frame.clone(), frame],
+    );
+    let out = handle_ad_focus(&mut dev, &AdConfig::default(), &mut SplitMixRng::new(22));
+    assert!(matches!(out, Ok(AdOutcome::Closed { .. })), "{out:?}");
+    assert_eq!(dev.backs, 1);
+    assert_eq!(dev.taps.len(), 2, "{:?}", dev.taps);
+    assert!(near(dev.taps[0], 500, 50), "{:?}", dev.taps);
+    assert!(near(dev.taps[1], 60, 60), "{:?}", dev.taps);
+
+    // Stubborn ad browser that never exits must hit timeout_ms and give up.
+    let mut stuck = Mock::new(vec![browser], vec![RgbImage::new(120, 200, WHITE)]);
+    let cfg = AdConfig {
+        timeout_ms: 5_000,
+        ..AdConfig::default()
+    };
+    let out = handle_ad_focus(&mut stuck, &cfg, &mut SplitMixRng::new(23));
+    assert!(
+        matches!(out, Ok(AdOutcome::GaveUp { elapsed_ms }) if elapsed_ms > cfg.timeout_ms),
+        "{out:?}"
+    );
+    assert!(stuck.backs >= 1);
+    assert_eq!(stuck.recorded, vec!["ad_without_known_control".to_string()]);
+}
+
+#[test]
+fn transient_unknown_focus_is_debounced_twice_before_exiting_ad_loop() {
+    // Two transient Unknown polls during an ad transition must not exit prematurely.
+    let mut dev = Mock::new(
+        vec![
+            ad(),
+            AdFocus::Unknown,
+            AdFocus::Unknown,
+            ad(),
+            AdFocus::Game,
+        ],
+        vec![RgbImage::new(120, 200, WHITE), x_frame()],
+    );
+    let out = handle_ad_focus(&mut dev, &AdConfig::default(), &mut SplitMixRng::new(24));
+    assert!(matches!(out, Ok(AdOutcome::Closed { .. })), "{out:?}");
+    assert_eq!(dev.taps.len(), 1, "{:?}", dev.taps);
+    assert!(near(dev.taps[0], 500, 50), "{:?}", dev.taps);
+
+    // Three consecutive Unknown polls after handling an ad leave cleanly.
+    let mut persistent = Mock::new(
+        vec![ad(), AdFocus::Unknown, AdFocus::Unknown, AdFocus::Unknown],
+        vec![RgbImage::new(120, 200, WHITE)],
+    );
+    let out = handle_ad_focus(
+        &mut persistent,
+        &AdConfig::default(),
+        &mut SplitMixRng::new(25),
+    );
+    assert!(matches!(out, Ok(AdOutcome::Closed { .. })), "{out:?}");
+    assert!(persistent.taps.is_empty());
+}
+
+#[test]
+fn spot_tolerance_scales_with_resolution() {
+    assert_eq!(spot_tolerance(270), 30);
+    assert_eq!(spot_tolerance(540), 30);
+    assert_eq!(spot_tolerance(1080), 60);
+}
+
+#[test]
+fn fresh_visible_control_is_tapped_before_back_escalation_up_to_cap() {
+    // 5 distinct control spots across frames (none repeating -> never hits per-spot dead limit),
+    // with back_after_ms=0 and back_after_taps=3: all 5 fresh controls are tapped up to
+    // max_control_taps=5, and on the 6th frame Back escalation fires instead of tapping a 6th time.
+    let make_x_at = |cx: i32| {
+        let mut f = RgbImage::new(540, 960, WHITE);
+        draw_x(&mut f, cx, 50, 10);
+        f
+    };
+    let frames = vec![
+        make_x_at(450),
+        make_x_at(500),
+        make_x_at(40),
+        make_x_at(90),
+        make_x_at(450),
+        make_x_at(500),
+    ];
+    let cfg = AdConfig {
+        back_after_ms: 0,
+        back_after_taps: 3,
+        max_control_taps: 5,
+        reveal_after_ms: 60_000,
+        ..AdConfig::default()
+    };
+    let mut dev = Mock::new(
+        vec![ad(), ad(), ad(), ad(), ad(), ad(), AdFocus::Game],
+        frames,
+    );
+    let out = handle_ad_focus(&mut dev, &cfg, &mut SplitMixRng::new(26));
+    assert!(matches!(out, Ok(AdOutcome::Closed { .. })), "{out:?}");
+    assert_eq!(dev.taps.len(), 5, "{:?}", dev.taps);
+    assert_eq!(dev.backs, 1);
+    assert_eq!(dev.recorded, vec!["ad_escalation".to_string()]);
+}
+
+#[test]
+fn lazy_pipeline_scan_first_short_circuits_on_first_usable_hit() {
+    struct CountingDetector(Rc<Cell<usize>>);
+    impl Detector for CountingDetector {
+        fn id(&self) -> &'static str {
+            "counting"
+        }
+        fn detect(&self, _img: &RgbImage) -> Option<Candidate> {
+            self.0.set(self.0.get() + 1);
+            None
+        }
+    }
+
+    let calls = Rc::new(Cell::new(0));
+    let pipeline = DetectorPipeline::empty()
+        .with_detector(CloseXDetector)
+        .with_detector(CountingDetector(Rc::clone(&calls)));
+
+    // CloseX matches -> CountingDetector must never be invoked.
+    let hit = pipeline.scan_first(&x_frame(), |_| true);
+    assert!(hit.is_some_and(|c| c.kind == DetectorKind::CloseX));
+    assert_eq!(calls.get(), 0);
+
+    // If the predicate rejects CloseX -> CountingDetector IS invoked.
+    let hit = pipeline.scan_first(&x_frame(), |_| false);
+    assert!(hit.is_none());
+    assert_eq!(calls.get(), 1);
 }
 
 // ---- Telemetry ----

@@ -32,15 +32,17 @@ pub mod state_machine;
 pub mod telemetry;
 
 pub use detectors::{
-    find_close_x, find_corner_chevron, find_corner_disc_button, find_skip_glyph, Candidate,
-    CloseXDetector, CornerChevronDetector, CornerDiscDetector, Detector, DetectorKind,
-    DetectorPipeline, ExclusionZone, SkipGlyphDetector, CLOSE_X_MIN_SCORE,
-    CORNER_CHEVRON_MIN_SCORE, CORNER_DISC_MIN_SCORE, SKIP_GLYPH_MIN_SCORE,
+    fast_forward_ready, find_close_x, find_corner_chevron, find_corner_disc_button,
+    find_fast_forward, find_hollow_skip_glyph, find_skip_glyph, AdFrame, Candidate, CloseXDetector,
+    CornerChevronDetector, CornerDiscDetector, Detector, DetectorKind, DetectorPipeline,
+    ExclusionZone, FastForwardDetector, HollowSkipGlyphDetector, SkipGlyphDetector,
+    CLOSE_X_MIN_SCORE, CORNER_CHEVRON_MIN_SCORE, CORNER_DISC_MIN_SCORE, FAST_FORWARD_MIN_SCORE,
+    FAST_FORWARD_READY_MIN_LUM, HOLLOW_SKIP_GLYPH_MIN_SCORE, SKIP_GLYPH_MIN_SCORE,
 };
-pub use image::RgbImage;
+pub use image::{RgbImage, CANONICAL_WIDTH};
 pub use rng::{jitter_tap, AdRng, SplitMixRng};
 pub use state_machine::{
-    handle_ad_focus, handle_ad_focus_with_pipeline, is_billing_component, AdConfig, AdFocus,
-    AdHost, AdOutcome, PopupAction, PurchaseGuard,
+    handle_ad_focus, handle_ad_focus_with_pipeline, is_ad_browser, is_billing_component,
+    spot_tolerance, AdConfig, AdFocus, AdHost, AdOutcome, PopupAction, PurchaseGuard,
 };
 pub use telemetry::AdEvidence;

@@ -11,8 +11,13 @@
 //!   candidate of the expected `kind` lies within `tol` px of `(x, y)`.
 //! * `negative`: the pipeline returns no candidate at all.
 
-use bot_ad_closer::image::fixtures::{draw_chevron, draw_disc, draw_skip, draw_x, noisy, WHITE};
-use bot_ad_closer::{DetectorPipeline, RgbImage};
+use bot_ad_closer::image::fixtures::{
+    draw_chevron, draw_disc, draw_fast_forward, draw_hollow_skip, draw_skip, draw_x, noisy, WHITE,
+};
+use bot_ad_closer::{
+    fast_forward_ready, find_close_x, find_fast_forward, find_hollow_skip_glyph, find_skip_glyph,
+    DetectorPipeline, RgbImage,
+};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
@@ -165,11 +170,17 @@ fn check_expectation(
 
 /// Deterministic in-memory synthetic fixtures covering each built-in detector and negatives.
 fn synthetic_cases() -> Vec<(&'static str, RgbImage, Expect)> {
+    let mut fast_forward = RgbImage::new(270, 480, (25, 25, 25));
+    draw_fast_forward(&mut fast_forward, 240, 28, 10, (245, 245, 245));
+
     let mut close_x = RgbImage::new(270, 480, WHITE);
     draw_x(&mut close_x, 250, 25, 5);
 
     let mut skip = RgbImage::new(270, 480, (10, 10, 10));
     draw_skip(&mut skip, 252, 20, 8, (230, 230, 230));
+
+    let mut hollow_skip = RgbImage::new(270, 480, (30, 30, 30));
+    draw_hollow_skip(&mut hollow_skip, 24, 28, 8, (240, 240, 240));
 
     let mut disc = RgbImage::new(270, 480, WHITE);
     draw_disc(&mut disc, 30, 30, 8);
@@ -183,6 +194,16 @@ fn synthetic_cases() -> Vec<(&'static str, RgbImage, Expect)> {
     draw_chevron(&mut chevron, 244, 29, 10, (240, 240, 240));
 
     vec![
+        (
+            "synthetic/fast_forward_top_right",
+            fast_forward,
+            Expect::Positive {
+                kind: "fast_forward".to_string(),
+                x: 240,
+                y: 28,
+                tol: 3,
+            },
+        ),
         (
             "synthetic/close_x_top_right",
             close_x,
@@ -200,6 +221,16 @@ fn synthetic_cases() -> Vec<(&'static str, RgbImage, Expect)> {
                 kind: "skip_glyph".to_string(),
                 x: 252,
                 y: 20,
+                tol: 3,
+            },
+        ),
+        (
+            "synthetic/hollow_skip_glyph_top_left",
+            hollow_skip,
+            Expect::Positive {
+                kind: "hollow_skip_glyph".to_string(),
+                x: 24,
+                y: 28,
                 tol: 3,
             },
         ),
@@ -332,6 +363,64 @@ fn png_round_trips_and_rejects_bad_input() {
 
     assert!(decode_png(b"not a png").is_err());
     assert!(decode_png(&rgb_png[..12]).is_err());
+}
+
+#[test]
+fn fyber_skip_pill_readiness_and_admob_hollow_skip_isolation() {
+    let dir = fixtures_dir().join("captured");
+    let load = |name: &str| {
+        let bytes = std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"));
+        decode_png(&bytes).unwrap_or_else(|e| panic!("decode {name}: {e}"))
+    };
+
+    for (name, expected_ready) in [
+        ("ad_fyber_skip_pill_counting.png", false),
+        ("ad_fyber_skip_pill_ready.png", true),
+    ] {
+        let img = load(name);
+        let (x, y, score) = find_fast_forward(&img).unwrap_or_else(|| panic!("pill on {name}"));
+        assert!(
+            (x - 966).abs() <= 12 && (y - 182).abs() <= 12,
+            "{name}: ({x}, {y}) score={score}"
+        );
+        assert_eq!(
+            fast_forward_ready(&img, x, y),
+            expected_ready,
+            "{name} readiness"
+        );
+        assert_eq!(find_hollow_skip_glyph(&img), None, "{name}");
+    }
+
+    let admob = load("ad_admob_hollow_skip.png");
+    let (x, y, score) = find_hollow_skip_glyph(&admob).expect("hollow skip on AdMob");
+    assert!((x - 58).abs() <= 10 && (y - 170).abs() <= 10, "({x}, {y})");
+    assert!(score >= 0.72, "score={score}");
+    assert_eq!(find_fast_forward(&admob), None);
+    assert_eq!(find_close_x(&admob), None);
+    assert_eq!(find_skip_glyph(&admob), None);
+
+    let endcard = load("ad_fyber_endcard_x.png");
+    let (x, y, _) = find_close_x(&endcard).expect("close X on Fyber endcard");
+    assert!(
+        (x - 1034).abs() <= 15 && (y - 156).abs() <= 15,
+        "({x}, {y})"
+    );
+    assert_eq!(find_fast_forward(&endcard), None);
+    assert_eq!(find_hollow_skip_glyph(&endcard), None);
+
+    for neg in [
+        "meta_open_website_pill.png",
+        "meta_redfin_skip_disc.png",
+        "meta_pemco_no_control.png",
+    ] {
+        let img = load(neg);
+        assert_eq!(find_fast_forward(&img), None, "fast_forward on {neg}");
+        assert_eq!(
+            find_hollow_skip_glyph(&img),
+            None,
+            "hollow_skip_glyph on {neg}"
+        );
+    }
 }
 
 #[test]

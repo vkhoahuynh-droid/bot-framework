@@ -2,7 +2,7 @@
 //! ("Open Store ⌄", "Open Website ⌄") that must be tapped to reveal the ad's close or skip
 //! control.
 
-use super::{Candidate, Detector, DetectorKind};
+use super::{AdFrame, Candidate, Detector, DetectorKind};
 use crate::image::RgbImage;
 
 /// Minimum normalised correlation for the top-right downward chevron inside a pill chip.
@@ -16,6 +16,10 @@ pub const CORNER_CHEVRON_MIN_SCORE: f32 = 0.72;
 /// Runs at lowest priority in [`super::DetectorPipeline::default_pipeline`] so a real close
 /// "X", skip glyph or corner disc is always preferred when present.
 pub fn find_corner_chevron(img: &RgbImage) -> Option<(i32, i32, f32)> {
+    AdFrame::new(img).run_normalized(find_corner_chevron_raw)
+}
+
+pub(super) fn find_corner_chevron_raw(img: &RgbImage) -> Option<(i32, i32, f32)> {
     let w = img.width as i32;
     let h = img.height as i32;
     if w < 60 || h < 60 {
@@ -117,13 +121,19 @@ impl Detector for CornerChevronDetector {
     }
 
     fn detect(&self, img: &RgbImage) -> Option<Candidate> {
-        find_corner_chevron(img).map(|(x, y, score)| Candidate {
-            x,
-            y,
-            score,
-            kind: DetectorKind::CornerChevron,
-            detector_id: self.id(),
-        })
+        self.detect_in_frame(&AdFrame::new(img))
+    }
+
+    fn detect_in_frame(&self, frame: &AdFrame<'_>) -> Option<Candidate> {
+        frame
+            .run_normalized(find_corner_chevron_raw)
+            .map(|(x, y, score)| Candidate {
+                x,
+                y,
+                score,
+                kind: DetectorKind::CornerChevron,
+                detector_id: self.id(),
+            })
     }
 }
 

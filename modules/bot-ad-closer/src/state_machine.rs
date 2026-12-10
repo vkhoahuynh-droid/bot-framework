@@ -7,7 +7,9 @@
 //! with a mock and a virtual clock, and runs unchanged on Android (adb / on-device shell)
 //! or iOS (WDA, where [`AdHost::supports_back`] is `false`).
 
-use crate::detectors::{find_close_x, Candidate, DetectorKind, DetectorPipeline};
+use crate::detectors::{
+    fast_forward_ready, find_close_x, Candidate, DetectorKind, DetectorPipeline,
+};
 use crate::image::RgbImage;
 use crate::rng::{jitter_tap, AdRng};
 use crate::telemetry::AdEvidence;
@@ -64,6 +66,14 @@ pub struct AdConfig {
     pub reveal_every_ms: u64,
     /// Start pressing Back (bounded) after this long without exiting the ad.
     pub back_after_ms: u64,
+    /// Also allow Back escalation once this many control taps have not closed the ad
+    /// (while still preferring a fresh visible control up to [`Self::max_control_taps`]).
+    pub back_after_taps: usize,
+    /// Hard cap on total control taps per ad before forcing Back escalation.
+    pub max_control_taps: usize,
+    /// Maximum elapsed time to wait on a counting-down (grey) Fyber "»" skip pill before
+    /// allowing fallback detectors or Back escalation.
+    pub pill_wait_max_ms: u64,
     /// Minimum gap between Back escalations so Back is not spammed every poll.
     pub back_cooldown_ms: u64,
     pub max_back_presses: usize,
@@ -89,6 +99,9 @@ impl Default for AdConfig {
             reveal_after_ms: 3_000,
             reveal_every_ms: 6_000,
             back_after_ms: 20_000,
+            back_after_taps: 3,
+            max_control_taps: 5,
+            pill_wait_max_ms: 20_000,
             back_cooldown_ms: 10_000,
             max_back_presses: 3,
             max_taps_per_spot: 2,
@@ -98,6 +111,19 @@ impl Default for AdConfig {
             blacklist_radius_px: 30,
         }
     }
+}
+
+/// Proximity radius in screen pixels for matching a previously tapped or blacklisted ad spot.
+/// Scales with screen width (~5.5%: 30 px at 540w, 60 px at 1080w).
+pub fn spot_tolerance(img_width: u32) -> i32 {
+    (img_width as i32 / 18).max(30)
+}
+
+/// Whether an in-package ad activity is an ad SDK's in-app browser (e.g. Fyber
+/// `InneractiveInternalBrowserActivity`). Matches `"browser"` case-insensitively without
+/// matching normal fullscreen ad WebViews (`FullScreenWebViewDisplay`).
+pub fn is_ad_browser(activity: &str) -> bool {
+    activity.to_ascii_lowercase().contains("browser")
 }
 
 /// True when an Android `pkg/activity` (or activity name) looks like an in-app purchase /
@@ -199,6 +225,40 @@ struct LastTap {
     reveal: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ControlAction {
+    Tap(Candidate),
+    WaitPill(Candidate),
+}
+
+fn blame_redirect<H: AdHost>(
+    host: &mut H,
+    target: &str,
+    now: u64,
+    blame_ms: u64,
+    last_tap: &mut Option<LastTap>,
+    bad_spots: &mut Vec<((i32, i32), Option<DetectorKind>)>,
+    reveal_allowed: &mut bool,
+) {
+    let Some(tap) = last_tap.take() else {
+        return;
+    };
+    if now.saturating_sub(tap.at_ms) > blame_ms {
+        return;
+    }
+    if tap.reveal {
+        *reveal_allowed = false;
+    } else {
+        let scope =
+            (tap.kind == Some(DetectorKind::CornerChevron)).then_some(DetectorKind::CornerChevron);
+        bad_spots.push((tap.spot, scope));
+    }
+    host.log(&format!(
+        "tap at ({}, {}) opened {target}; not tapping there again",
+        tap.spot.0, tap.spot.1
+    ));
+}
+
 /// Deals with whatever non-game screen has focus, using the built-in detector pipeline.
 /// See the module docs.
 pub fn handle_ad_focus<H: AdHost, R: AdRng>(
@@ -210,7 +270,8 @@ pub fn handle_ad_focus<H: AdHost, R: AdRng>(
 }
 
 /// [`handle_ad_focus`] with a custom detector order, extra detectors or exclusion zones.
-/// The first candidate (in pipeline order) that is not blacklisted is tapped.
+/// The first candidate (in pipeline order) that is not blacklisted is tapped (or waited on
+/// while a Fyber "»" skip pill is still counting down).
 pub fn handle_ad_focus_with_pipeline<H: AdHost, R: AdRng>(
     host: &mut H,
     cfg: &AdConfig,
@@ -220,13 +281,16 @@ pub fn handle_ad_focus_with_pipeline<H: AdHost, R: AdRng>(
     let can_back = host.supports_back();
     let started = host.now_ms();
     let mut handled = false;
+    let mut unknown_focus_streak = 0usize;
     let mut back_presses = 0usize;
     let mut last_back_ms: Option<u64> = None;
     let mut escalation_recorded = false;
     let mut store_returns = 0usize;
+    let mut control_taps = 0usize;
     let mut last_reveal: Option<u64> = None;
     let mut last_tap: Option<LastTap> = None;
-    let mut last_control_spot: Option<((i32, i32), DetectorKind, usize)> = None;
+    // Per-spot recent tap counts `(spot, kind, count, last_tap_ms)`.
+    let mut tapped_spots: Vec<((i32, i32), DetectorKind, usize, u64)> = Vec::new();
     // `(spot, only_kind)`: `None` blocks every detector at `spot` (trap close/skip buttons);
     // `Some(CornerChevron)` blocks only the pill chip itself so a real X / skip that appears
     // in that corner after returning from Play Store / browser can still be tapped.
@@ -238,7 +302,7 @@ pub fn handle_ad_focus_with_pipeline<H: AdHost, R: AdRng>(
         let elapsed = now.saturating_sub(started);
         dead_spots.retain(|&(_, until)| now < until);
         match host.focus()? {
-            AdFocus::Game | AdFocus::Unknown => {
+            AdFocus::Game => {
                 if !handled {
                     return Ok(AdOutcome::NotInAd);
                 }
@@ -248,26 +312,39 @@ pub fn handle_ad_focus_with_pipeline<H: AdHost, R: AdRng>(
                     elapsed_ms: elapsed,
                 });
             }
-            AdFocus::External(component) => {
-                handled = true;
-                if let Some(tap) = last_tap.take() {
-                    if now.saturating_sub(tap.at_ms) <= cfg.redirect_blame_ms {
-                        if tap.reveal {
-                            reveal_allowed = false;
-                        } else {
-                            let scope = if tap.kind == Some(DetectorKind::CornerChevron) {
-                                Some(DetectorKind::CornerChevron)
-                            } else {
-                                None
-                            };
-                            bad_spots.push((tap.spot, scope));
-                        }
-                        host.log(&format!(
-                            "tap at ({}, {}) opened {component}; not tapping there again",
-                            tap.spot.0, tap.spot.1
-                        ));
-                    }
+            AdFocus::Unknown => {
+                // Brief activity transitions (skip -> end card, store -> game) can report
+                // unreadable focus momentarily; debounce twice (500 ms apart) before leaving
+                // the ad loop.
+                if handled && unknown_focus_streak < 2 {
+                    unknown_focus_streak += 1;
+                    host.sleep_ms(500);
+                    continue;
                 }
+                if !handled {
+                    return Ok(AdOutcome::NotInAd);
+                }
+                host.log(&format!(
+                    "focus unreadable after {}s; leaving ad loop",
+                    elapsed / 1000
+                ));
+                host.sleep_ms(800);
+                return Ok(AdOutcome::Closed {
+                    elapsed_ms: elapsed,
+                });
+            }
+            AdFocus::External(component) => {
+                unknown_focus_streak = 0;
+                handled = true;
+                blame_redirect(
+                    host,
+                    &component,
+                    now,
+                    cfg.redirect_blame_ms,
+                    &mut last_tap,
+                    &mut bad_spots,
+                    &mut reveal_allowed,
+                );
                 if elapsed > cfg.timeout_ms {
                     host.log(&format!(
                         "stuck in external screen {component} after {}s; giving up",
@@ -288,6 +365,10 @@ pub fn handle_ad_focus_with_pipeline<H: AdHost, R: AdRng>(
                         .to_detail_string();
                         host.record_unknown(&img, "ad_without_known_control", &detail);
                     }
+                    if can_back {
+                        host.back()?;
+                    }
+                    host.sleep_ms(1_500);
                     return Ok(AdOutcome::GaveUp {
                         elapsed_ms: elapsed,
                     });
@@ -320,6 +401,7 @@ pub fn handle_ad_focus_with_pipeline<H: AdHost, R: AdRng>(
                 host.sleep_ms(1_500);
             }
             AdFocus::GameAd(activity) => {
+                unknown_focus_streak = 0;
                 if !handled {
                     host.log(&format!(
                         "{activity} on screen; waiting for its close control"
@@ -327,53 +409,103 @@ pub fn handle_ad_focus_with_pipeline<H: AdHost, R: AdRng>(
                 }
                 handled = true;
                 let hostile = is_billing_component(&activity);
-                if hostile {
-                    if let Some(tap) = last_tap.take() {
-                        if now.saturating_sub(tap.at_ms) <= cfg.redirect_blame_ms && !tap.reveal {
-                            bad_spots.push((tap.spot, None));
-                        }
-                    }
-                    if can_back {
-                        if elapsed > cfg.timeout_ms {
-                            host.log(&format!(
-                                "stuck in hostile billing activity {activity} after {}s; giving up",
-                                elapsed / 1000
-                            ));
-                            if let Ok(img) = host.capture() {
-                                let detail = AdEvidence {
-                                    activity: activity.clone(),
-                                    elapsed_ms: elapsed,
-                                    frame_width: img.width,
-                                    frame_height: img.height,
-                                    back_presses,
-                                    store_returns,
-                                    dead_control: false,
-                                    bad_spots: bad_spots.iter().map(|&(s, _)| s).collect(),
-                                    last_candidates: Vec::new(),
-                                }
-                                .to_detail_string();
-                                host.record_unknown(&img, "ad_without_known_control", &detail);
-                            }
-                            return Ok(AdOutcome::GaveUp {
-                                elapsed_ms: elapsed,
-                            });
-                        }
+                let browser = !hostile && is_ad_browser(&activity);
+                if hostile || browser {
+                    blame_redirect(
+                        host,
+                        &activity,
+                        now,
+                        cfg.redirect_blame_ms,
+                        &mut last_tap,
+                        &mut bad_spots,
+                        &mut reveal_allowed,
+                    );
+                    if elapsed > cfg.timeout_ms {
+                        let label = if hostile {
+                            "hostile billing activity"
+                        } else {
+                            "ad browser activity"
+                        };
                         host.log(&format!(
-                            "hostile billing activity {activity}; pressing Back"
+                            "stuck in {label} {activity} after {}s; giving up",
+                            elapsed / 1000
                         ));
+                        if let Ok(img) = host.capture() {
+                            let detail = AdEvidence {
+                                activity: activity.clone(),
+                                elapsed_ms: elapsed,
+                                frame_width: img.width,
+                                frame_height: img.height,
+                                back_presses,
+                                store_returns,
+                                dead_control: false,
+                                bad_spots: bad_spots.iter().map(|&(s, _)| s).collect(),
+                                last_candidates: Vec::new(),
+                            }
+                            .to_detail_string();
+                            host.record_unknown(&img, "ad_without_known_control", &detail);
+                        }
+                        if can_back {
+                            host.back()?;
+                        }
+                        host.sleep_ms(2_000);
+                        return Ok(AdOutcome::GaveUp {
+                            elapsed_ms: elapsed,
+                        });
+                    }
+                    if hostile {
+                        if can_back {
+                            host.log(&format!(
+                                "hostile billing activity {activity}; pressing Back"
+                            ));
+                            host.back()?;
+                            host.sleep_ms(1_500);
+                        } else {
+                            // No Back: never tap inside a billing screen; wait (bounded by
+                            // timeout_ms above) for it to go away.
+                            host.sleep_ms(cfg.poll_ms);
+                        }
+                    } else if can_back {
+                        host.log(&format!("{activity} is an ad's browser; pressing Back"));
                         host.back()?;
                         host.sleep_ms(1_500);
-                        continue;
+                    } else {
+                        host.log(&format!(
+                            "{activity} is an ad's browser; no Back on this platform, switching back to the game"
+                        ));
+                        host.return_to_game()?;
+                        host.sleep_ms(1_500);
                     }
-                    // No Back: never tap inside a billing screen; wait (bounded by the
-                    // timeout below) for it to go away.
+                    continue;
                 }
                 let img = host.capture()?;
-                let candidates = if hostile {
-                    Vec::new()
-                } else {
-                    pipeline.scan(&img)
+                let radius = ((cfg.blacklist_radius_px as f32 * img.width as f32 / 540.0).round()
+                    as i32)
+                    .max(cfg.blacklist_radius_px);
+                let near_spot = |a: (i32, i32), b: (i32, i32)| {
+                    (a.0 - b.0).abs() < radius && (a.1 - b.1).abs() < radius
                 };
+                let blocked = |c: &Candidate| {
+                    bad_spots.iter().any(|&(s, scope)| {
+                        near_spot(s, (c.x, c.y)) && scope.is_none_or(|only| only == c.kind)
+                    }) || dead_spots.iter().any(|&(s, _)| near_spot(s, (c.x, c.y)))
+                };
+                let allow_pill_wait = elapsed < cfg.pill_wait_max_ms;
+                let (action, candidates) = pipeline.scan_until(&img, |c| {
+                    if blocked(c) {
+                        return None;
+                    }
+                    if c.kind == DetectorKind::FastForward {
+                        if fast_forward_ready(&img, c.x, c.y) {
+                            return Some(ControlAction::Tap(*c));
+                        }
+                        if allow_pill_wait {
+                            return Some(ControlAction::WaitPill(*c));
+                        }
+                        return None;
+                    }
+                    Some(ControlAction::Tap(*c))
+                });
                 let evidence = |dead_control: bool, back_presses: usize| AdEvidence {
                     activity: activity.clone(),
                     elapsed_ms: elapsed,
@@ -407,33 +539,29 @@ pub fn handle_ad_focus_with_pipeline<H: AdHost, R: AdRng>(
                         elapsed_ms: elapsed,
                     });
                 }
-                if hostile {
-                    host.sleep_ms(cfg.poll_ms);
+                if let Some(ControlAction::WaitPill(c)) = action {
+                    host.log(&format!(
+                        "skip pill at ({}, {}) still counting down",
+                        c.x, c.y
+                    ));
+                    host.sleep_ms(1_000);
                     continue;
                 }
-                let radius = (cfg.blacklist_radius_px as f32 * img.width as f32 / 540.0) as i32;
-                let near_spot = |a: (i32, i32), b: (i32, i32)| {
-                    (a.0 - b.0).abs() < radius && (a.1 - b.1).abs() < radius
-                };
-                let blocked = |c: &Candidate| {
-                    bad_spots.iter().any(|&(s, scope)| {
-                        near_spot(s, (c.x, c.y)) && scope.is_none_or(|only| only == c.kind)
-                    }) || dead_spots.iter().any(|&(s, _)| near_spot(s, (c.x, c.y)))
-                };
-                let button = candidates.iter().find(|c| !blocked(c)).copied();
-
                 let mut dead_control_hit = false;
-                if let Some(c) = button {
+                if let Some(ControlAction::Tap(c)) = action {
                     let (x, y, kind) = (c.x, c.y, c.kind);
-                    let count = match last_control_spot {
-                        Some((prev, prev_kind, n))
-                            if near_spot(prev, (x, y)) && prev_kind == kind =>
+                    let existing_idx = tapped_spots.iter().position(|&(prev, prev_kind, _, _)| {
+                        near_spot(prev, (x, y)) && prev_kind == kind
+                    });
+                    let prev_count = match existing_idx {
+                        Some(idx)
+                            if now.saturating_sub(tapped_spots[idx].3) < cfg.dead_spot_ttl_ms =>
                         {
-                            n + 1
+                            tapped_spots[idx].2
                         }
-                        _ => 1,
+                        _ => 0,
                     };
-                    if count > cfg.max_taps_per_spot {
+                    if prev_count >= cfg.max_taps_per_spot {
                         // Already tapped max_taps_per_spot times with no effect: mark dead
                         // temporarily (expires for carousels) and escalate to Back.
                         host.log(&format!(
@@ -442,10 +570,16 @@ pub fn handle_ad_focus_with_pipeline<H: AdHost, R: AdRng>(
                             cfg.dead_spot_ttl_ms / 1000
                         ));
                         dead_spots.push(((x, y), now + cfg.dead_spot_ttl_ms));
-                        last_control_spot = None;
+                        if let Some(idx) = existing_idx {
+                            tapped_spots.swap_remove(idx);
+                        }
                         dead_control_hit = true;
-                    } else {
-                        last_control_spot = Some(((x, y), kind, count));
+                    } else if control_taps < cfg.max_control_taps {
+                        // Prefer tapping a fresh visible control over blindly pressing Back at
+                        // 20 s or after 3 taps, up to max_control_taps so runaway false hits
+                        // still escalate.
+                        control_taps += 1;
+                        let new_count = prev_count + 1;
                         // A person notices the control and reaches for it (before it fades).
                         host.sleep_ms(rng.range_u64(cfg.react_ms.0, cfg.react_ms.1));
                         let (tx, ty) = jitter_tap(x, y, 3, rng);
@@ -454,17 +588,24 @@ pub fn handle_ad_focus_with_pipeline<H: AdHost, R: AdRng>(
                             elapsed / 1000
                         ));
                         host.tap(tx, ty)?;
+                        let tap_ms = host.now_ms();
+                        match existing_idx {
+                            Some(idx) => tapped_spots[idx] = ((x, y), kind, new_count, tap_ms),
+                            None => tapped_spots.push(((x, y), kind, new_count, tap_ms)),
+                        }
                         last_tap = Some(LastTap {
                             spot: (x, y),
                             kind: Some(kind),
-                            at_ms: host.now_ms(),
+                            at_ms: tap_ms,
                             reveal: false,
                         });
                         host.sleep_ms(1_500);
                         continue;
                     }
                 }
-                let escalate = dead_control_hit || elapsed >= cfg.back_after_ms;
+                let escalate = dead_control_hit
+                    || control_taps >= cfg.back_after_taps
+                    || elapsed >= cfg.back_after_ms;
                 let back_ready = can_back
                     && back_presses < cfg.max_back_presses
                     && last_back_ms.is_none_or(|t| now.saturating_sub(t) >= cfg.back_cooldown_ms);

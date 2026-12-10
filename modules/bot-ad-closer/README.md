@@ -42,18 +42,24 @@ let pipeline = DetectorPipeline::default_pipeline()
 
 | Module | Role |
 | --- | --- |
-| `image` | `RgbImage` (row-major RGB) + `image::fixtures` drawing helpers (`draw_x`, `draw_skip`, `draw_disc`, `noisy`) for tests here and downstream |
-| `detectors` | `Detector` trait, `Candidate`, `DetectorKind`, `ExclusionZone`, `DetectorPipeline`; built-ins `CloseXDetector`, `SkipGlyphDetector`, `CornerDiscDetector` (algorithms/thresholds unchanged from `vision.rs`; free functions `find_*` kept) |
-| `state_machine` | `AdHost`, `AdFocus`, `AdConfig`, `AdOutcome`, `handle_ad_focus[_with_pipeline]`, `is_billing_component`, `PurchaseGuard` |
+| `image` | `RgbImage` (row-major RGB, bilinear `resize_to_width`, `CANONICAL_WIDTH = 540`) + `image::fixtures` drawing helpers (`draw_x`, `draw_skip`, `draw_hollow_skip`, `draw_fast_forward`, `draw_disc`, `draw_chevron`, `noisy`) for tests here and downstream |
+| `detectors` | `Detector` trait, `AdFrame` (shared single canonical-width resize), `Candidate`, `DetectorKind`, `ExclusionZone`, `DetectorPipeline` (eager `scan` and lazy `scan_first`); built-ins `FastForwardDetector` (`fast_forward_ready`), `CloseXDetector`, `SkipGlyphDetector`, `HollowSkipGlyphDetector`, `CornerDiscDetector`, `CornerChevronDetector` (free functions `find_*` kept) |
+| `state_machine` | `AdHost`, `AdFocus`, `AdConfig`, `AdOutcome`, `handle_ad_focus[_with_pipeline]`, `is_billing_component`, `is_ad_browser`, `spot_tolerance`, `PurchaseGuard` |
 | `telemetry` | `AdEvidence::to_detail_string()` — one grep-friendly line passed to `record_unknown` |
 | `rng` | `AdRng` trait, `SplitMixRng` (bit-identical to the driver's `SeededRng`), `jitter_tap` |
 
-State machine (unchanged from `ad.rs`): tap the first non-blacklisted candidate after a
-human reaction delay; a store redirect within `redirect_blame_ms` blacklists the tapped
-spot (or disables reveal taps); billing screens get Back, never taps; a spot tapped more
-than `max_taps_per_spot` times goes dead for `dead_spot_ttl_ms` (carousels reuse it) and
-escalates to Back; Back is bounded (`max_back_presses`, `back_cooldown_ms`); reveal taps
-hit a blank left edge; after `timeout_ms` the frame is recorded and the handler gives up.
+State machine: lazily scans each frame on a single canonical-width resize and taps the
+first non-blacklisted candidate after a human reaction delay; a grey (counting-down) Fyber
+"»" skip pill short-circuits and waits (up to `pill_wait_max_ms`) rather than falling
+through to `CloseX` or reveal taps; a store, billing, or in-package ad-browser redirect
+within `redirect_blame_ms` blacklists the tapped spot (or disables reveal taps, using
+resolution-scaled `spot_tolerance`); billing and ad-browser screens get Back, never taps,
+and enforce `timeout_ms`; transient `AdFocus::Unknown` is debounced twice (500 ms apart)
+while in an ad; a spot tapped `max_taps_per_spot` times goes dead for `dead_spot_ttl_ms`
+(carousels reuse it) and escalates to Back; fresh visible controls are tapped before Back
+escalation up to `max_control_taps`; Back is bounded (`max_back_presses`,
+`back_cooldown_ms`); reveal taps hit a blank left edge; after `timeout_ms` the frame is
+recorded and the handler gives up.
 
 When `supports_back()` is `false` (iOS) the handler never calls `back()`: store and
 billing redirects use `return_to_game()`, in-app billing screens are waited out without

@@ -4,10 +4,14 @@
 # Columns: file<TAB>case<TAB>kind<TAB>x<TAB>y<TAB>tol<TAB>note
 #   file  path relative to fixtures/ (PNG at original capture resolution, e.g. captured/...)
 #   case  positive | negative
-#   kind  expected DetectorKind::as_str() (close_x, skip_glyph, corner_disc, or a custom name); '-' for negative
+#   kind  expected DetectorKind::as_str() (fast_forward, close_x, skip_glyph, hollow_skip_glyph, corner_disc, corner_chevron, or a custom name); '-' for negative
 #   x y   expected tap target in frame pixels; '-' for negative
 #   tol   max |dx| and |dy| in px; '-' for negative
 #   note  free text (source game, ad network, date)
 captured/meta_open_website_pill.png	positive	corner_chevron	980	165	30	fillwords, Meta AudienceNetwork "Open Website v" pill, 2026-12-07
 captured/meta_redfin_skip_disc.png	positive	skip_glyph	994	166	20	fillwords, Meta AudienceNetwork Redfin skip disc, 2026-12-07
 captured/meta_pemco_no_control.png	negative	-	-	-	-	fillwords, Meta AudienceNetwork PEMCO end-card with no control, 2026-12-07
+captured/ad_fyber_skip_pill_counting.png	positive	fast_forward	966	182	12	fillwords, Fyber/Temu counting-down grey ">>" skip pill (not ready yet), 2026-12-09
+captured/ad_fyber_skip_pill_ready.png	positive	fast_forward	966	182	12	fillwords, Fyber/Temu ready white ">>" skip pill, 2026-12-09
+captured/ad_fyber_endcard_x.png	positive	close_x	1034	156	15	fillwords, Fyber/Temu end-card close X, 2026-12-09
+captured/ad_admob_hollow_skip.png	positive	hollow_skip_glyph	58	170	10	fillwords, AdMob video hollow ">|" skip glyph on translucent dark disc, 2026-12-09
