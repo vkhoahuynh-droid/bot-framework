@@ -19,3 +19,5 @@ captured/ad_mintegral_endcard_ring_x.png	positive	ring_close_x	1012	66	15	holest
 captured/ad_mintegral_video_countdown_x.png	positive	close_x	1023	68	15	holestars, Mintegral rewarded video playing (countdown) ring X on dark video, 2026-12-13
 captured/game_holestars_event_map_red_x.png	negative	-	-	-	-	holestars, game event map with its own red close X (game UI, not an ad), 2026-12-13
 captured/game_holestars_missions_red_x.png	negative	-	-	-	-	holestars, game missions popup with its own red close X (game UI, not an ad), 2026-12-13
+captured/ad_applovin_skip_google_play.png	positive	skip_glyph	68	169	15	holestars, AppLovin FreeCash ">| Google Play" skip pill in top-left, 2026-12-13
+captured/ad_applovin_stage2_skip_disc.png	positive	skip_glyph	74	172	15	holestars, AppLovin stage-2 ">|" skip disc in top-left revealed after tap/return, 2026-12-13

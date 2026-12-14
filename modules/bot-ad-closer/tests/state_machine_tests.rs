@@ -522,6 +522,45 @@ fn corner_chevron_redirect_allows_revealed_close_x_in_same_corner() {
     assert!(near(dev.taps[1], 500, 50), "{:?}", dev.taps);
 }
 
+#[test]
+fn skip_glyph_redirect_allows_revealed_close_x_and_expires_for_stage2_skip() {
+    // AppLovin ">| Google Play" in top-left redirects to Play Store; returning reveals a
+    // real close "X" in the same corner (tapped immediately because redirect blame for
+    // SkipGlyph is scoped to SkipGlyph).
+    let mut skip_frame = RgbImage::new(540, 960, (25, 25, 25));
+    draw_fast_forward(&mut skip_frame, 483, 60, 16, (250, 250, 250));
+    let mut x_same_corner = RgbImage::new(540, 960, WHITE);
+    draw_x(&mut x_same_corner, 483, 60, 10);
+
+    let store = AdFocus::External("com.android.vending/.AssetBrowserActivity".into());
+    let mut dev = Mock::new(
+        vec![ad(), store.clone(), ad(), AdFocus::Game],
+        vec![skip_frame.clone(), x_same_corner],
+    );
+    let out = handle_ad_focus(&mut dev, &AdConfig::default(), &mut SplitMixRng::new(15));
+    assert!(matches!(out, Ok(AdOutcome::Closed { .. })), "{out:?}");
+    assert_eq!(dev.returns, 1);
+    assert_eq!(dev.taps.len(), 2, "{:?}", dev.taps);
+    assert!(near(dev.taps[0], 483, 60), "{:?}", dev.taps);
+    assert!(near(dev.taps[1], 483, 60), "{:?}", dev.taps);
+
+    // Stage-2 skip glyph in the same corner: once bad_spot_ttl_ms expires, it can be tapped.
+    let cfg = AdConfig {
+        bad_spot_ttl_ms: 2_000,
+        back_after_ms: 60_000,
+        reveal_after_ms: 60_000,
+        poll_ms: 1_500,
+        ..AdConfig::default()
+    };
+    let mut dev2 = Mock::new(
+        vec![ad(), store, ad(), ad(), AdFocus::Game],
+        vec![skip_frame.clone(), skip_frame.clone(), skip_frame],
+    );
+    let out = handle_ad_focus(&mut dev2, &cfg, &mut SplitMixRng::new(16));
+    assert!(matches!(out, Ok(AdOutcome::Closed { .. })), "{out:?}");
+    assert_eq!(dev2.taps.len(), 2, "{:?}", dev2.taps);
+}
+
 // ---- Hardening: Fyber pill wait, ad browser, Unknown debounce, cap, lazy scan ----
 
 #[test]

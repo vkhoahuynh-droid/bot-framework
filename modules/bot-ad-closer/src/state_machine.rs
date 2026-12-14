@@ -83,6 +83,10 @@ pub struct AdConfig {
     /// Dead spots expire after this long so carousel ads ("Ad 1 of 2" -> "Ad 2 of 2")
     /// that reuse the same skip position ~5 s later can still be tapped.
     pub dead_spot_ttl_ms: u64,
+    /// Redirect-blamed spots expire after this long so multi-stage ads (AppLovin
+    /// ">| Google Play" -> stage-2 ">|" in the same corner) are not locked out for the
+    /// full ad timeout.
+    pub bad_spot_ttl_ms: u64,
     /// Human reaction delay before tapping a found control.
     pub react_ms: (u64, u64),
     /// Poll interval while waiting for a control.
@@ -106,6 +110,7 @@ impl Default for AdConfig {
             max_back_presses: 3,
             max_taps_per_spot: 2,
             dead_spot_ttl_ms: 4_000,
+            bad_spot_ttl_ms: 15_000,
             react_ms: (300, 800),
             poll_ms: 1_500,
             blacklist_radius_px: 30,
@@ -235,23 +240,30 @@ fn blame_redirect<H: AdHost>(
     host: &mut H,
     target: &str,
     now: u64,
-    blame_ms: u64,
+    cfg: &AdConfig,
     last_tap: &mut Option<LastTap>,
-    bad_spots: &mut Vec<((i32, i32), Option<DetectorKind>)>,
+    bad_spots: &mut Vec<((i32, i32), Option<DetectorKind>, u64)>,
     reveal_allowed: &mut bool,
 ) {
     let Some(tap) = last_tap.take() else {
         return;
     };
-    if now.saturating_sub(tap.at_ms) > blame_ms {
+    if now.saturating_sub(tap.at_ms) > cfg.redirect_blame_ms {
         return;
     }
     if tap.reveal {
         *reveal_allowed = false;
     } else {
-        let scope =
-            (tap.kind == Some(DetectorKind::CornerChevron)).then_some(DetectorKind::CornerChevron);
-        bad_spots.push((tap.spot, scope));
+        let scope = match tap.kind {
+            Some(
+                k @ (DetectorKind::CornerChevron
+                | DetectorKind::SkipGlyph
+                | DetectorKind::HollowSkipGlyph
+                | DetectorKind::FastForward),
+            ) => Some(k),
+            _ => None,
+        };
+        bad_spots.push((tap.spot, scope, now.saturating_add(cfg.bad_spot_ttl_ms)));
     }
     host.log(&format!(
         "tap at ({}, {}) opened {target}; not tapping there again",
@@ -291,16 +303,19 @@ pub fn handle_ad_focus_with_pipeline<H: AdHost, R: AdRng>(
     let mut last_tap: Option<LastTap> = None;
     // Per-spot recent tap counts `(spot, kind, count, last_tap_ms)`.
     let mut tapped_spots: Vec<((i32, i32), DetectorKind, usize, u64)> = Vec::new();
-    // `(spot, only_kind)`: `None` blocks every detector at `spot` (trap close/skip buttons);
-    // `Some(CornerChevron)` blocks only the pill chip itself so a real X / skip that appears
-    // in that corner after returning from Play Store / browser can still be tapped.
-    let mut bad_spots: Vec<((i32, i32), Option<DetectorKind>)> = Vec::new();
+    // `(spot, only_kind, until_ms)`: `None` blocks every detector at `spot` (trap close
+    // buttons); `Some(kind)` for pills/skip glyphs blocks only that kind so a real X
+    // revealed in that corner after returning from Play Store / browser is tapped at once,
+    // and expires at `until_ms` so stage-2 skip controls in the same corner are not locked
+    // out for the full timeout.
+    let mut bad_spots: Vec<((i32, i32), Option<DetectorKind>, u64)> = Vec::new();
     let mut dead_spots: Vec<((i32, i32), u64)> = Vec::new();
     let mut reveal_allowed = true;
     loop {
         let now = host.now_ms();
         let elapsed = now.saturating_sub(started);
         dead_spots.retain(|&(_, until)| now < until);
+        bad_spots.retain(|&(_, _, until)| now < until);
         match host.focus()? {
             AdFocus::Game => {
                 if !handled {
@@ -340,7 +355,7 @@ pub fn handle_ad_focus_with_pipeline<H: AdHost, R: AdRng>(
                     host,
                     &component,
                     now,
-                    cfg.redirect_blame_ms,
+                    cfg,
                     &mut last_tap,
                     &mut bad_spots,
                     &mut reveal_allowed,
@@ -359,7 +374,7 @@ pub fn handle_ad_focus_with_pipeline<H: AdHost, R: AdRng>(
                             back_presses,
                             store_returns,
                             dead_control: false,
-                            bad_spots: bad_spots.iter().map(|&(s, _)| s).collect(),
+                            bad_spots: bad_spots.iter().map(|&(s, _, _)| s).collect(),
                             last_candidates: Vec::new(),
                         }
                         .to_detail_string();
@@ -415,7 +430,7 @@ pub fn handle_ad_focus_with_pipeline<H: AdHost, R: AdRng>(
                         host,
                         &activity,
                         now,
-                        cfg.redirect_blame_ms,
+                        cfg,
                         &mut last_tap,
                         &mut bad_spots,
                         &mut reveal_allowed,
@@ -439,7 +454,7 @@ pub fn handle_ad_focus_with_pipeline<H: AdHost, R: AdRng>(
                                 back_presses,
                                 store_returns,
                                 dead_control: false,
-                                bad_spots: bad_spots.iter().map(|&(s, _)| s).collect(),
+                                bad_spots: bad_spots.iter().map(|&(s, _, _)| s).collect(),
                                 last_candidates: Vec::new(),
                             }
                             .to_detail_string();
@@ -486,7 +501,7 @@ pub fn handle_ad_focus_with_pipeline<H: AdHost, R: AdRng>(
                     (a.0 - b.0).abs() < radius && (a.1 - b.1).abs() < radius
                 };
                 let blocked = |c: &Candidate| {
-                    bad_spots.iter().any(|&(s, scope)| {
+                    bad_spots.iter().any(|&(s, scope, _)| {
                         near_spot(s, (c.x, c.y)) && scope.is_none_or(|only| only == c.kind)
                     }) || dead_spots.iter().any(|&(s, _)| near_spot(s, (c.x, c.y)))
                 };
@@ -514,7 +529,7 @@ pub fn handle_ad_focus_with_pipeline<H: AdHost, R: AdRng>(
                     back_presses,
                     store_returns,
                     dead_control,
-                    bad_spots: bad_spots.iter().map(|&(s, _)| s).collect(),
+                    bad_spots: bad_spots.iter().map(|&(s, _, _)| s).collect(),
                     last_candidates: candidates.clone(),
                 };
                 if elapsed > cfg.timeout_ms {
