@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "next_item_id": 16,
+  "next_item_id": 28,
   "items": [
     {
       "id": "EXP-015",
@@ -17,6 +17,216 @@
       "notes": [
         "proposal: Decide whether new unknown reasons from an `ok` run should open a bot-failure issue or only be counted/labelled lower priority, or share known reasons across managers"
       ],
+      "resolution_note": "",
+      "resolved_on": null
+    },
+    {
+      "id": "EXP-016",
+      "tag": "agent-tools",
+      "count": 1,
+      "summary": "The Claude Code executor definition listed `Bash` but not `PowerShell`. On the Windows host the executor had no command tool, so T1 was blocked. A session restart was then needed to reload the definition. The same goes for model changes, which apply only to newly spawned workers",
+      "proposed_target": "templates/ .claude/agents/executor.md + tools/bot-kit/install_kit.py",
+      "status": "open",
+      "first_seen": "2026-12-14",
+      "last_seen": "2026-12-14",
+      "seen_in": [
+        "holestars-bringup"
+      ],
+      "notes": [
+        "proposal: The executor agent template lists both `Bash` and `PowerShell`. `install_kit.py`, or the Claude Code bring-up preflight, checks that the worker has a command tool on the host OS before the first order. Document that model or tool edits need a fresh spawn"
+      ],
+      "resolution_note": "",
+      "resolved_on": null
+    },
+    {
+      "id": "EXP-017",
+      "tag": "recon-vision",
+      "count": 1,
+      "summary": "Live recon was slow: the model viewed full-resolution 1080x2388 PNGs (1-2 MB each) directly, took one tool round trip per tap/capture/look, re-viewed identical frames (10 identical frames during the relaunch test) and polled with the model during timer and load waits; Pillow was not installed and the kit has no capture helper",
+      "proposed_target": "tools/bot-kit/ + protocols/android-e2e.md",
+      "status": "open",
+      "first_seen": "2026-12-14",
+      "last_seen": "2026-12-14",
+      "seen_in": [
+        "holestars-bringup"
+      ],
+      "notes": [
+        "proposal: Add a stdlib or host-native `screen_capture` helper (HoleStars `tools/hs_capture.ps1` is a working prototype): capture with `exec-out screencap -p`; downscale or crop for model viewing (1/2-scale JPEG/PNG copy, full-resolution original kept as evidence); hash-dedupe consecutive frames; `wait-until-changed` / `wait-until-stable` polling with a timeout; an `act-then-capture` batch (tap or drag, wait, capture). In android-e2e.md, require model viewing of downscaled frames only. The same code seeds the bot's stuck-screen detection"
+      ],
+      "resolution_note": "",
+      "resolved_on": null
+    },
+    {
+      "id": "EXP-018",
+      "tag": "rea",
+      "count": 1,
+      "summary": "REA CLI 7.0.0 expects jadx-headless-mcp 0.8.0, but the installed provider was 0.7.1, so `inspect-android-package` failed. No preflight caught the mismatch",
+      "proposed_target": "protocols/android-rea.md",
+      "status": "open",
+      "first_seen": "2026-12-14",
+      "last_seen": "2026-12-14",
+      "seen_in": [
+        "holestars-bringup"
+      ],
+      "notes": [
+        "proposal: Add a REA preflight to android-rea.md: `rea --version` plus a provider version check against the expected matrix, and pin the compatible jadx-headless-mcp version per REA release"
+      ],
+      "resolution_note": "",
+      "resolved_on": null
+    },
+    {
+      "id": "EXP-019",
+      "tag": "android-runtime",
+      "count": 1,
+      "summary": "An arm64-only Unity IL2CPP game under MuMu libnb/Houdini 12 SIGABRTs (\"stack corruption detected\", near Crashlytics native init) or hangs on the splash on the first launch after install or `pm clear`; a force-stop and relaunch works; the recon checklist has no ABI/translation check",
+      "proposed_target": "protocols/android-rea.md",
+      "status": "open",
+      "first_seen": "2026-12-14",
+      "last_seen": "2026-12-14",
+      "seen_in": [
+        "holestars-bringup"
+      ],
+      "notes": [
+        "proposal: Recon step: check the APK ABIs against the device `ro.product.cpu.abilist` and native bridge (`ro.dalvik.vm.native.bridge`, libnb/houdini). Warn that translated arm64 Unity games may crash on first launch, and recommend a relaunch-on-hang rule in the bot's recovery"
+      ],
+      "resolution_note": "",
+      "resolved_on": null
+    },
+    {
+      "id": "EXP-020",
+      "tag": "recon-data",
+      "count": 1,
+      "summary": "The recon checklist only points at `/data/data/<pkg>/` (root). It misses app-specific external storage (`/sdcard/Android/data/<pkg>/files/`), where this game caches plaintext levels and config",
+      "proposed_target": "protocols/android-rea.md",
+      "status": "open",
+      "first_seen": "2026-12-14",
+      "last_seen": "2026-12-14",
+      "seen_in": [
+        "holestars-bringup"
+      ],
+      "notes": [
+        "proposal: Add `/sdcard/Android/data/<pkg>/files/` (no root needed) to the recon and root-config steps. Snapshot it redacted, like prefs"
+      ],
+      "resolution_note": "",
+      "resolved_on": null
+    },
+    {
+      "id": "EXP-021",
+      "tag": "orchestration",
+      "count": 1,
+      "summary": "With `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=1`, the orchestrator cannot use the web-fetch helper while the executor runs, so web research is limited to WebSearch snippets",
+      "proposed_target": "protocols/orchestration.md",
+      "status": "open",
+      "first_seen": "2026-12-14",
+      "last_seen": "2026-12-14",
+      "seen_in": [
+        "holestars-bringup"
+      ],
+      "notes": [
+        "proposal: Note that the orchestrator should do web research before spawning or after the executor finishes, or rely on WebSearch only while a worker is running"
+      ],
+      "resolution_note": "",
+      "resolved_on": null
+    },
+    {
+      "id": "EXP-022",
+      "tag": "recon-privacy",
+      "count": 1,
+      "summary": "Splash and loading screenshots showed the on-screen Player ID. Nothing in recon flagged it until late, and the executor had to black out frames afterwards",
+      "proposed_target": "protocols/android-rea.md",
+      "status": "open",
+      "first_seen": "2026-12-14",
+      "last_seen": "2026-12-14",
+      "seen_in": [
+        "holestars-bringup"
+      ],
+      "notes": [
+        "proposal: Add a step to the recon checklist: find screens that show account or player IDs (splash, settings, support) and mask that region during capture"
+      ],
+      "resolution_note": "",
+      "resolved_on": null
+    },
+    {
+      "id": "EXP-023",
+      "tag": "context-drift",
+      "count": 1,
+      "summary": "`context/state.md` stayed at T9 (\"uncommitted bot/, T10 pending\") while the orchestrator checkpoint and task ledger moved on to T15 and a published release; `architecture.md`/`known-issues.md` stayed unpopulated templates and `bot/README.md` still listed pruned modules. Found only by a later audit",
+      "proposed_target": "protocols/context-lifecycle.md",
+      "status": "open",
+      "first_seen": "2026-12-14",
+      "last_seen": "2026-12-14",
+      "seen_in": [
+        "holestars-bringup"
+      ],
+      "notes": [
+        "proposal: At each task close (and before a release), refresh `state.md` and `known-issues.md` from the checkpoint, or make `state.md` a pointer to the checkpoint so there is one source of truth; add a release checklist item for README/module tables"
+      ],
+      "resolution_note": "",
+      "resolved_on": null
+    },
+    {
+      "id": "EXP-024",
+      "tag": "recon-scope",
+      "count": 1,
+      "summary": "Manual T3 play took about 67 minutes and 332 tool calls but only reached level 2. Hand-driving a continuous-control game through adb is a poor way to explore deep content",
+      "proposed_target": "protocols/android-rea.md",
+      "status": "open",
+      "first_seen": "2026-12-14",
+      "last_seen": "2026-12-14",
+      "seen_in": [
+        "holestars-bringup"
+      ],
+      "notes": [
+        "proposal: For continuous-control games, cap manual live recon to the first win and lose flows plus calibration. Build a minimal closed-loop bot early and let it reach deeper content, rather than playing by hand"
+      ],
+      "resolution_note": "",
+      "resolved_on": null
+    },
+    {
+      "id": "EXP-025",
+      "tag": "architecture-hybrid",
+      "count": 1,
+      "summary": "For rooted Android Unity IL2CPP action/physics games (dynamic themes, camera zoom, physics-scattered entities), document a standard **hybrid read-only IL2CPP memory oracle + plaintext config + color-dynamic UI vision** pattern: recover read-only field/static offsets from `global-metadata.dat` + `libil2cpp.so` to read live player/entity poses and state from `/proc/<pid>/mem` (zero drift, zero theme/color fragility, strictly read-only without hooks), combine with plaintext `/sdcard` config/level JSON when available, and use color-dynamic vision for UI states, popups, and ads",
+      "proposed_target": "protocols/android-rea.md + protocols/android-e2e.md",
+      "status": "open",
+      "first_seen": "2026-12-14",
+      "last_seen": "2026-12-14",
+      "seen_in": [
+        "holestars-bringup"
+      ],
+      "notes": [],
+      "resolution_note": "",
+      "resolved_on": null
+    },
+    {
+      "id": "EXP-026",
+      "tag": "il2cpp-memory-offsets",
+      "count": 1,
+      "summary": "Add a reusable **read-only IL2CPP memory offset workflow & helper** to the framework: extract class/field/static offsets from `global-metadata.dat` + `libil2cpp.so`, locate runtime `Il2CppClass`/singleton/instance pointers and read live structs via root `/proc/<pid>/mem` (handling arm64/Houdini address layouts), and pin/verify offsets against the APK/libil2cpp BuildId so updates fail loudly instead of reading garbage",
+      "proposed_target": "tools/bot-kit/ + protocols/android-rea.md",
+      "status": "open",
+      "first_seen": "2026-12-14",
+      "last_seen": "2026-12-14",
+      "seen_in": [
+        "holestars-bringup"
+      ],
+      "notes": [],
+      "resolution_note": "",
+      "resolved_on": null
+    },
+    {
+      "id": "EXP-027",
+      "tag": "vision-color-dynamic",
+      "count": 1,
+      "summary": "Require **color-dynamic** vision by default in Android bot guidelines: avoid hardcoded RGB/HSV thresholds for surfaces, items, or themed UI that vary across levels/themes/lighting; prefer adaptive background estimation, local contrast/chroma deviation, structural/shape cues, or per-level calibration",
+      "proposed_target": "protocols/android-e2e.md",
+      "status": "open",
+      "first_seen": "2026-12-14",
+      "last_seen": "2026-12-14",
+      "seen_in": [
+        "holestars-bringup"
+      ],
+      "notes": [],
       "resolution_note": "",
       "resolved_on": null
     }
@@ -313,6 +523,30 @@
         "EXP-013",
         "EXP-014",
         "EXP-015"
+      ]
+    },
+    {
+      "date": "2026-12-14",
+      "slug": "holestars-bringup",
+      "bot": "Hole Stars (com.moonactive.holestars)",
+      "stack": "Rust (rust-android template, planned); Claude Code orchestrator+executor on Windows host; MuMu x86_64 emulator with Houdini ARM translation",
+      "mode": "Development (new bot bring-up T1-T15, released v0.1.0-beta.2)",
+      "status": "imported",
+      "summary": "Bring-up of an arm64-only Unity IL2CPP game to beta (read-only memory oracle, 26 straight phone wins); friction from a missing executor shell, a REA provider mismatch, a first-launch crash under translation, slow screenshot analysis, and stale context docs.",
+      "entry_path": "experience/entries/2026-12-14-holestars-bringup.md",
+      "item_ids": [
+        "EXP-016",
+        "EXP-017",
+        "EXP-018",
+        "EXP-019",
+        "EXP-020",
+        "EXP-021",
+        "EXP-022",
+        "EXP-023",
+        "EXP-024",
+        "EXP-025",
+        "EXP-026",
+        "EXP-027"
       ]
     }
   ]
