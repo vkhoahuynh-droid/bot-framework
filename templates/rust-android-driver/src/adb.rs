@@ -159,11 +159,18 @@ pub fn parse_focus(dumpsys: &str, package: &str, game_activities: &[&str]) -> Fo
 /// `pkg/activity` of the focused app, or of the focused window when no app line exists.
 fn focused_component(dumpsys: &str) -> Option<String> {
     // Prefer the focused app (stable during window transitions), then the focused window.
+    // With more than one display (a screen recording or cast adds a virtual one) each key
+    // appears once per display, and the extra display reports `null`: take the first line
+    // that names a component instead of the first line.
     ["mFocusedApp=", "mCurrentFocus="].iter().find_map(|key| {
-        let line = dumpsys.lines().find(|l| l.contains(key))?;
-        line.split_whitespace()
-            .find(|tok| tok.contains('/'))
-            .map(|tok| tok.trim_end_matches('}').to_string())
+        dumpsys
+            .lines()
+            .filter(|l| l.contains(key))
+            .find_map(|line| {
+                line.split_whitespace()
+                    .find(|tok| tok.contains('/'))
+                    .map(|tok| tok.trim_end_matches('}').to_string())
+            })
     })
 }
 
@@ -800,6 +807,10 @@ mod tests {
             parse_focus("  mCurrentFocus=null", pkg, &acts),
             Focus::Unknown
         );
+        // Screen recording adds a display whose focus is null and is listed first (Moto,
+        // HoleStars beta.4): the game on the main display must still be found.
+        let recording = "  mCurrentFocus=null\n  mFocusedApp=null\n  mCurrentFocus=Window{e00e711 u0 com.example.game/com.unity3d.player.UnityPlayerActivity}\n  mFocusedApp=ActivityRecord{121 u0 com.example.game/com.unity3d.player.UnityPlayerActivity t2147}";
+        assert_eq!(parse_focus(recording, pkg, &acts), Focus::Game);
     }
 
     #[test]
