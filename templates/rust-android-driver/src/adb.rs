@@ -140,6 +140,13 @@ pub enum Focus {
     Unknown,
 }
 
+/// Ad SDK activities that are rendered by *another* app's process yet are still the game's
+/// ad: Facebook Audience Network can show its full-screen (rewarded) ads inside the Facebook
+/// app (`com.facebook.katana/com.facebook.ads.internal.ipc.AudienceNetworkRemoteActivity`).
+/// They are [`Focus::GameAd`] (wait for the ad's own close control), not a store/browser
+/// redirect: switching back to the game ends the ad early and forfeits a reward.
+const REMOTE_AD_ACTIVITIES: &[&str] = &["com.facebook.ads."];
+
 /// Classifies `dumpsys window` output. `game_activities` are substrings that identify the
 /// game's own activities (e.g. `"UnityPlayer"`); record them at bring-up.
 pub fn parse_focus(dumpsys: &str, package: &str, game_activities: &[&str]) -> Focus {
@@ -148,7 +155,11 @@ pub fn parse_focus(dumpsys: &str, package: &str, game_activities: &[&str]) -> Fo
     };
     let (pkg, activity) = component.split_once('/').unwrap_or((&component, ""));
     if pkg != package {
-        Focus::External(component.clone())
+        if REMOTE_AD_ACTIVITIES.iter().any(|a| activity.contains(a)) {
+            Focus::GameAd(component.clone())
+        } else {
+            Focus::External(component.clone())
+        }
     } else if game_activities.iter().any(|a| activity.contains(a)) {
         Focus::Game
     } else {
@@ -811,6 +822,19 @@ mod tests {
         // HoleStars beta.4): the game on the main display must still be found.
         let recording = "  mCurrentFocus=null\n  mFocusedApp=null\n  mCurrentFocus=Window{e00e711 u0 com.example.game/com.unity3d.player.UnityPlayerActivity}\n  mFocusedApp=ActivityRecord{121 u0 com.example.game/com.unity3d.player.UnityPlayerActivity t2147}";
         assert_eq!(parse_focus(recording, pkg, &acts), Focus::Game);
+        // Facebook Audience Network rewarded ad rendered by the Facebook app (HoleStars
+        // beta.8): an ad to close with its X, not a redirect to leave.
+        let fb = "  mCurrentFocus=Window{f1 u0 com.facebook.katana/com.facebook.ads.internal.ipc.AudienceNetworkRemoteActivity}\n  mFocusedApp=ActivityRecord{f2 u0 com.facebook.katana/com.facebook.ads.internal.ipc.AudienceNetworkRemoteActivity t31}";
+        assert_eq!(
+            parse_focus(fb, pkg, &acts),
+            Focus::GameAd(
+                "com.facebook.katana/com.facebook.ads.internal.ipc.AudienceNetworkRemoteActivity"
+                    .into()
+            )
+        );
+        // The Facebook app itself (e.g. a "Learn more" redirect) is still external.
+        let fb_app = "  mCurrentFocus=Window{f3 u0 com.facebook.katana/com.facebook.katana.LoginActivity}";
+        assert!(matches!(parse_focus(fb_app, pkg, &acts), Focus::External(_)));
     }
 
     #[test]
