@@ -28,7 +28,10 @@ import com.botframework.manager.core.OverlayState
  * Callable from any thread; all window work happens on the main looper, and every WindowManager
  * call is guarded so a revoked overlay permission or an OEM quirk never crashes the service.
  */
-class FloatingOverlay(context: Context) {
+class FloatingOverlay(
+    context: Context,
+    private val onTap: (() -> Unit)? = null,
+) {
     private val ctx = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
     private val wm = ctx.getSystemService(WindowManager::class.java)
@@ -122,45 +125,50 @@ class FloatingOverlay(context: Context) {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(280)
         }
         val line1 = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(dot, LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(8) })
-            addView(title, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         }
-        level = TextView(ctx).apply { textSize = 12f; setTextColor(LEVEL_TEXT); isSingleLine = true }
+        level = TextView(ctx).apply {
+            textSize = 12f
+            setTextColor(LEVEL_TEXT)
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+        }
         timer = TextView(ctx).apply { textSize = 12f; setTextColor(Color.WHITE); typeface = Typeface.MONOSPACE; isSingleLine = true }
         val line2 = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), dp(2), 0, 0)
-            addView(level)
+            addView(level, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             addView(TextView(ctx).apply { text = "  ·  "; textSize = 12f; setTextColor(SEPARATOR) })
-            addView(timer)
+            addView(timer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         root = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(6), dp(12), dp(6))
             background = GradientDrawable().apply {
                 cornerRadius = dp(14).toFloat()
                 setColor(GLASS)
                 setStroke(dp(1), GLASS_BORDER)
             }
-            addView(line1)
-            addView(line2)
+            addView(line1, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(line2, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            setOnClickListener { onTap?.invoke() }
             // Not part of any app UI: keep it out of accessibility focus so it never distracts.
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
     }
 
     private fun params() = WindowManager.LayoutParams(
-        ViewGroup.LayoutParams.WRAP_CONTENT,
-        ViewGroup.LayoutParams.WRAP_CONTENT,
+        dp(PANEL_WIDTH_DP),
+        dp(PANEL_HEIGHT_DP),
         WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
         PixelFormat.TRANSLUCENT,
     ).apply {
@@ -184,6 +192,8 @@ class FloatingOverlay(context: Context) {
     private fun dp(v: Int) = (v * ctx.resources.displayMetrics.density).toInt()
 
     private companion object {
+        const val PANEL_WIDTH_DP = 250
+        const val PANEL_HEIGHT_DP = 52
         const val PULSE_MS = 550L
         const val DIM_ALPHA = 0.25f
         /** Coinbase-style dark glass (MainActivity palette). */

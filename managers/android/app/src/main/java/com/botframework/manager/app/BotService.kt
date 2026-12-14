@@ -53,22 +53,25 @@ class BotService : Service() {
     override fun onCreate() {
         super.onCreate()
         host = Host.get(this)
-        overlay = FloatingOverlay(this)
+        overlay = FloatingOverlay(this) { requestStop("overlay tap") }
         createChannel()
+    }
+
+    private fun requestStop(source: String = "notification") {
+        generation++
+        host.scheduleEnabled = false
+        host.cancel.set(true)
+        clearOverlay()
+        host.log("[service] stop requested ($source)")
+        toast("Stopping bot")
+        tick?.cancel(false)
+        stopIfIdle()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startInForeground(host.status)
         when (intent?.action) {
-            ACTION_STOP -> {
-                generation++
-                host.scheduleEnabled = false
-                host.cancel.set(true)
-                clearOverlay()
-                host.log("[service] stop requested")
-                tick?.cancel(false)
-                stopIfIdle()
-            }
+            ACTION_STOP -> requestStop("stop action")
             ACTION_SCHEDULE_ON -> {
                 host.scheduleEnabled = true
                 host.log("[service] scheduler on")
