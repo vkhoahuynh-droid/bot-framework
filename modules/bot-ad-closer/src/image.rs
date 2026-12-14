@@ -111,6 +111,32 @@ pub mod fixtures {
         }
     }
 
+    /// Thin ring of radius `r` with an "X" inside (arms reach 0.6 r), both in `ink`
+    /// (Mintegral-style end-card close button).
+    pub fn draw_ring_x(img: &mut RgbImage, cx: i32, cy: i32, r: i32, ink: (u8, u8, u8)) {
+        for i in 0..360 {
+            let a = (i as f32).to_radians();
+            for d in [-0.5f32, 0.0, 0.5] {
+                let rr = r as f32 + d;
+                let x = (cx as f32 + rr * a.cos()).round() as i32;
+                let y = (cy as f32 + rr * a.sin()).round() as i32;
+                if x >= 0 && y >= 0 {
+                    img.set_pixel(x as u32, y as u32, ink);
+                }
+            }
+        }
+        let arm = (0.6 * r as f32) as i32;
+        for d in -arm..=arm {
+            for t in 0..2 {
+                for (x, y) in [(cx + d + t, cy + d), (cx + d + t, cy - d)] {
+                    if x >= 0 && y >= 0 {
+                        img.set_pixel(x as u32, y as u32, ink);
+                    }
+                }
+            }
+        }
+    }
+
     /// "▶|" glyph of size `s` with its box centred at (cx, cy).
     pub fn draw_skip(img: &mut RgbImage, cx: i32, cy: i32, s: i32, ink: (u8, u8, u8)) {
         for y in 0..s {

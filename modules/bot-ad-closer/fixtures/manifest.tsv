@@ -15,3 +15,7 @@ captured/ad_fyber_skip_pill_counting.png	positive	fast_forward	966	182	12	fillwo
 captured/ad_fyber_skip_pill_ready.png	positive	fast_forward	966	182	12	fillwords, Fyber/Temu ready white ">>" skip pill, 2026-12-09
 captured/ad_fyber_endcard_x.png	positive	close_x	1034	156	15	fillwords, Fyber/Temu end-card close X, 2026-12-09
 captured/ad_admob_hollow_skip.png	positive	hollow_skip_glyph	58	170	10	fillwords, AdMob video hollow ">|" skip glyph on translucent dark disc, 2026-12-09
+captured/ad_mintegral_endcard_ring_x.png	positive	ring_close_x	1012	66	15	holestars, Mintegral MBRewardVideoActivity end card: thin white ring X on grey, 2026-12-13
+captured/ad_mintegral_video_countdown_x.png	positive	close_x	1023	68	15	holestars, Mintegral rewarded video playing (countdown) ring X on dark video, 2026-12-13
+captured/game_holestars_event_map_red_x.png	negative	-	-	-	-	holestars, game event map with its own red close X (game UI, not an ad), 2026-12-13
+captured/game_holestars_missions_red_x.png	negative	-	-	-	-	holestars, game missions popup with its own red close X (game UI, not an ad), 2026-12-13

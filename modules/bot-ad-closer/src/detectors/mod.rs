@@ -11,6 +11,7 @@ pub mod corner_chevron;
 pub mod corner_disc;
 pub mod fast_forward;
 pub mod hollow_skip_glyph;
+pub mod ring_close_x;
 pub mod skip_glyph;
 
 pub use close_x::{find_close_x, CloseXDetector, CLOSE_X_MIN_SCORE};
@@ -23,6 +24,7 @@ pub use fast_forward::{
 pub use hollow_skip_glyph::{
     find_hollow_skip_glyph, HollowSkipGlyphDetector, HOLLOW_SKIP_GLYPH_MIN_SCORE,
 };
+pub use ring_close_x::{find_ring_close_x, RingCloseXDetector, RING_CLOSE_X_MIN_SCORE};
 pub use skip_glyph::{find_skip_glyph, SkipGlyphDetector, SKIP_GLYPH_MIN_SCORE};
 
 use crate::image::{RgbImage, CANONICAL_WIDTH};
@@ -96,6 +98,8 @@ impl<'a> AdFrame<'a> {
 pub enum DetectorKind {
     FastForward,
     CloseX,
+    /// Thin bright ring with a bright X inside (Mintegral end card).
+    RingCloseX,
     SkipGlyph,
     HollowSkipGlyph,
     CornerDisc,
@@ -109,6 +113,7 @@ impl DetectorKind {
         match self {
             DetectorKind::FastForward => "fast_forward",
             DetectorKind::CloseX => "close_x",
+            DetectorKind::RingCloseX => "ring_close_x",
             DetectorKind::SkipGlyph => "skip_glyph",
             DetectorKind::HollowSkipGlyph => "hollow_skip_glyph",
             DetectorKind::CornerDisc => "corner_disc",
@@ -200,13 +205,14 @@ impl DetectorPipeline {
     }
 
     /// Built-in order: Fyber "»" skip pill (highest priority since `CloseX` can fire on its
-    /// rim), close X, filled ▶| skip glyph, hollow ▷| skip glyph (AdMob), corner disc, corner
-    /// chevron (lowest priority so real close/skip controls are always preferred over
+    /// rim), close X, ring close X (bright ring X on a dark/grey end card), filled ▶| skip
+    /// glyph, hollow ▷| skip glyph (AdMob), corner disc, corner chevron (lowest priority so real close/skip controls are always preferred over
     /// "Open Store ⌄" / "Open Website ⌄").
     pub fn default_pipeline() -> Self {
         Self::empty()
             .with_detector(FastForwardDetector)
             .with_detector(CloseXDetector)
+            .with_detector(RingCloseXDetector)
             .with_detector(SkipGlyphDetector)
             .with_detector(HollowSkipGlyphDetector)
             .with_detector(CornerDiscDetector)
@@ -323,6 +329,7 @@ mod tests {
             assert_eq!(find_hollow_skip_glyph(&img), None);
             assert_eq!(find_corner_disc_button(&img), None);
             assert_eq!(find_corner_chevron(&img), None);
+            assert_eq!(find_ring_close_x(&img), None);
             assert!(DetectorPipeline::default_pipeline().scan(&img).is_empty());
         }
     }
@@ -334,6 +341,7 @@ mod tests {
             vec![
                 "fast_forward",
                 "close_x",
+                "ring_close_x",
                 "skip_glyph",
                 "hollow_skip_glyph",
                 "corner_disc",
@@ -348,6 +356,7 @@ mod tests {
         );
         assert_eq!(DetectorKind::CornerDisc.to_string(), "corner_disc");
         assert_eq!(DetectorKind::CornerChevron.to_string(), "corner_chevron");
+        assert_eq!(DetectorKind::RingCloseX.to_string(), "ring_close_x");
     }
 
     #[test]

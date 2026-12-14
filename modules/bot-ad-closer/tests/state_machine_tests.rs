@@ -467,6 +467,7 @@ fn custom_detector_is_registered_and_tapped_in_priority_order() {
         vec![
             "fast_forward",
             "close_x",
+            "ring_close_x",
             "skip_glyph",
             "hollow_skip_glyph",
             "corner_disc",

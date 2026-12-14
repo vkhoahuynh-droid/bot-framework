@@ -12,7 +12,8 @@
 //! * `negative`: the pipeline returns no candidate at all.
 
 use bot_ad_closer::image::fixtures::{
-    draw_chevron, draw_disc, draw_fast_forward, draw_hollow_skip, draw_skip, draw_x, noisy, WHITE,
+    draw_chevron, draw_disc, draw_fast_forward, draw_hollow_skip, draw_ring_x, draw_skip, draw_x,
+    noisy, WHITE,
 };
 use bot_ad_closer::{
     fast_forward_ready, find_close_x, find_fast_forward, find_hollow_skip_glyph, find_skip_glyph,
@@ -193,6 +194,9 @@ fn synthetic_cases() -> Vec<(&'static str, RgbImage, Expect)> {
     }
     draw_chevron(&mut chevron, 244, 29, 10, (240, 240, 240));
 
+    let mut ring_x = RgbImage::new(270, 480, (40, 44, 52));
+    draw_ring_x(&mut ring_x, 250, 30, 8, (235, 235, 235));
+
     vec![
         (
             "synthetic/fast_forward_top_right",
@@ -251,6 +255,16 @@ fn synthetic_cases() -> Vec<(&'static str, RgbImage, Expect)> {
                 kind: "corner_chevron".to_string(),
                 x: 244,
                 y: 29,
+                tol: 4,
+            },
+        ),
+        (
+            "synthetic/ring_close_x_top_right",
+            ring_x,
+            Expect::Positive {
+                kind: "ring_close_x".to_string(),
+                x: 250,
+                y: 30,
                 tol: 4,
             },
         ),

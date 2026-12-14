@@ -33,11 +33,12 @@ pub mod telemetry;
 
 pub use detectors::{
     fast_forward_ready, find_close_x, find_corner_chevron, find_corner_disc_button,
-    find_fast_forward, find_hollow_skip_glyph, find_skip_glyph, AdFrame, Candidate, CloseXDetector,
-    CornerChevronDetector, CornerDiscDetector, Detector, DetectorKind, DetectorPipeline,
-    ExclusionZone, FastForwardDetector, HollowSkipGlyphDetector, SkipGlyphDetector,
-    CLOSE_X_MIN_SCORE, CORNER_CHEVRON_MIN_SCORE, CORNER_DISC_MIN_SCORE, FAST_FORWARD_MIN_SCORE,
-    FAST_FORWARD_READY_MIN_LUM, HOLLOW_SKIP_GLYPH_MIN_SCORE, SKIP_GLYPH_MIN_SCORE,
+    find_fast_forward, find_hollow_skip_glyph, find_ring_close_x, find_skip_glyph, AdFrame,
+    Candidate, CloseXDetector, CornerChevronDetector, CornerDiscDetector, Detector, DetectorKind,
+    DetectorPipeline, ExclusionZone, FastForwardDetector, HollowSkipGlyphDetector,
+    RingCloseXDetector, SkipGlyphDetector, CLOSE_X_MIN_SCORE, CORNER_CHEVRON_MIN_SCORE,
+    CORNER_DISC_MIN_SCORE, FAST_FORWARD_MIN_SCORE, FAST_FORWARD_READY_MIN_LUM,
+    HOLLOW_SKIP_GLYPH_MIN_SCORE, RING_CLOSE_X_MIN_SCORE, SKIP_GLYPH_MIN_SCORE,
 };
 pub use image::{RgbImage, CANONICAL_WIDTH};
 pub use rng::{jitter_tap, AdRng, SplitMixRng};

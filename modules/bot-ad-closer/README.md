@@ -42,8 +42,8 @@ let pipeline = DetectorPipeline::default_pipeline()
 
 | Module | Role |
 | --- | --- |
-| `image` | `RgbImage` (row-major RGB, bilinear `resize_to_width`, `CANONICAL_WIDTH = 540`) + `image::fixtures` drawing helpers (`draw_x`, `draw_skip`, `draw_hollow_skip`, `draw_fast_forward`, `draw_disc`, `draw_chevron`, `noisy`) for tests here and downstream |
-| `detectors` | `Detector` trait, `AdFrame` (shared single canonical-width resize), `Candidate`, `DetectorKind`, `ExclusionZone`, `DetectorPipeline` (eager `scan` and lazy `scan_first`); built-ins `FastForwardDetector` (`fast_forward_ready`), `CloseXDetector`, `SkipGlyphDetector`, `HollowSkipGlyphDetector`, `CornerDiscDetector`, `CornerChevronDetector` (free functions `find_*` kept) |
+| `image` | `RgbImage` (row-major RGB, bilinear `resize_to_width`, `CANONICAL_WIDTH = 540`) + `image::fixtures` drawing helpers (`draw_x`, `draw_skip`, `draw_hollow_skip`, `draw_fast_forward`, `draw_disc`, `draw_chevron`, `draw_ring_x`, `noisy`) for tests here and downstream |
+| `detectors` | `Detector` trait, `AdFrame` (shared single canonical-width resize), `Candidate`, `DetectorKind`, `ExclusionZone`, `DetectorPipeline` (eager `scan` and lazy `scan_first`); built-ins `FastForwardDetector` (`fast_forward_ready`), `CloseXDetector`, `RingCloseXDetector` (thin ring + X, Mintegral end cards), `SkipGlyphDetector`, `HollowSkipGlyphDetector`, `CornerDiscDetector`, `CornerChevronDetector` (free functions `find_*` kept) |
 | `state_machine` | `AdHost`, `AdFocus`, `AdConfig`, `AdOutcome`, `handle_ad_focus[_with_pipeline]`, `is_billing_component`, `is_ad_browser`, `spot_tolerance`, `PurchaseGuard` |
 | `telemetry` | `AdEvidence::to_detail_string()` — one grep-friendly line passed to `record_unknown` |
 | `rng` | `AdRng` trait, `SplitMixRng` (bit-identical to the driver's `SeededRng`), `jitter_tap` |
