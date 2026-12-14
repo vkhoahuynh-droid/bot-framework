@@ -31,7 +31,7 @@ pub(super) fn find_close_x_raw(img: &RgbImage) -> Option<(i32, i32, f32)> {
     let at = |x: i32, y: i32| lum[(y * w + x) as usize] as f32;
     let scale = (w as f32 / 540.0).max(0.5);
     let mut best: Option<(i32, i32, f32)> = None;
-    for base_r in [6.0f32, 8.0, 10.0, 12.0, 14.0, 16.0] {
+    for base_r in [5.0f32, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0] {
         let r = (base_r * scale).round() as i32;
         // Thick strokes fill the axes near the centre: sample the background between the arms
         // further out on larger X's.

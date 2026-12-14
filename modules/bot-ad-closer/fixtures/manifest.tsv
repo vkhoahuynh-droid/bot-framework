@@ -21,3 +21,4 @@ captured/game_holestars_event_map_red_x.png	negative	-	-	-	-	holestars, game eve
 captured/game_holestars_missions_red_x.png	negative	-	-	-	-	holestars, game missions popup with its own red close X (game UI, not an ad), 2026-12-13
 captured/ad_applovin_skip_google_play.png	positive	skip_glyph	68	169	15	holestars, AppLovin FreeCash ">| Google Play" skip pill in top-left, 2026-12-13
 captured/ad_applovin_stage2_skip_disc.png	positive	skip_glyph	74	172	15	holestars, AppLovin stage-2 ">|" skip disc in top-left revealed after tap/return, 2026-12-13
+captured/ad_applovin_endcard_x.png	positive	close_x	1004	178	15	holestars, AppLovin end-card 22x22 white X in faint ring at top-right, 2026-12-13
